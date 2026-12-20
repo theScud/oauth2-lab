@@ -1,0 +1,18 @@
+{
+  "name": "oauth2-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Learn OAuth 2.0 by running, reading and breaking a tiny from-scratch implementation.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/start.js",
+    "as": "node src/auth-server.js",
+    "rs": "node src/resource-server.js",
+    "client": "node src/client.js",
+    "bot": "node src/bot.js",
+    "test": "LAB_QUIET=1 LAB_PORT_OFFSET=10000 node --test test/*.test.js"
+  }
+}

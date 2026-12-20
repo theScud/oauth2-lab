@@ -1,0 +1,45 @@
+# Render Blueprint: deploys the three OAuth parties as three separate services,
+# each with its own https://<name>.onrender.com address.
+#
+# The URLs below assume Render gives each service the subdomain matching its
+# name. If one is taken, Render adds a suffix: copy the real URLs from the
+# dashboard into these env vars (on every service) and redeploy.
+services:
+  - type: web
+    name: oauth2-lab-2d8c6b-as
+    runtime: node
+    plan: free
+    buildCommand: "true" # no dependencies to install
+    startCommand: node src/auth-server.js
+    healthCheckPath: /.well-known/oauth-authorization-server
+    envVars:
+      - { key: NODE_VERSION, value: "22" }
+      - { key: LAB_DEBUG, value: "false" }
+      - { key: AS_URL, value: https://oauth2-lab-2d8c6b-as.onrender.com }
+      - { key: RS_URL, value: https://oauth2-lab-2d8c6b-rs.onrender.com }
+      - { key: CLIENT_URL, value: https://oauth2-lab-2d8c6b-app.onrender.com }
+
+  - type: web
+    name: oauth2-lab-2d8c6b-rs
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node src/resource-server.js
+    envVars:
+      - { key: NODE_VERSION, value: "22" }
+      - { key: AS_URL, value: https://oauth2-lab-2d8c6b-as.onrender.com }
+      - { key: RS_URL, value: https://oauth2-lab-2d8c6b-rs.onrender.com }
+      - { key: CLIENT_URL, value: https://oauth2-lab-2d8c6b-app.onrender.com }
+
+  - type: web
+    name: oauth2-lab-2d8c6b-app
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node src/client.js
+    envVars:
+      - { key: NODE_VERSION, value: "22" }
+      - { key: LAB_DEBUG, value: "false" }
+      - { key: AS_URL, value: https://oauth2-lab-2d8c6b-as.onrender.com }
+      - { key: RS_URL, value: https://oauth2-lab-2d8c6b-rs.onrender.com }
+      - { key: CLIENT_URL, value: https://oauth2-lab-2d8c6b-app.onrender.com }
