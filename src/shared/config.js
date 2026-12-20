@@ -24,3 +24,24 @@ export const CLIENT_URL = trim(process.env.CLIENT_URL ?? `http://localhost:${POR
 
 // /debug dumps every live token. Handy on your laptop, unacceptable on the internet.
 export const DEBUG_PAGE_ENABLED = process.env.LAB_DEBUG !== 'false';
+
+// Passkeys from a native iOS app: the app may only use the AS's domain as its
+// passkey RP ID if the AS lists it in /.well-known/apple-app-site-association.
+// Format: "<TEAM ID>.<bundle id>", comma-separated, e.g. "ABCDE12345.com.oauthlab.demo".
+export const APPLE_APP_IDS = (process.env.APPLE_APP_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+
+// Passkeys from the Android app. Format: "<package>=<SHA-256 signing cert fingerprint>",
+// comma-separated, e.g. "com.oauthlab.demo=AB:CD:…". Served as /.well-known/assetlinks.json,
+// and turned into the origin Android writes into clientDataJSON (lesson 10).
+export const ANDROID_APPS = (process.env.ANDROID_APPS ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+  .map((entry) => {
+    const [packageName, fingerprint] = entry.split('=');
+    const hash = Buffer.from(fingerprint.replaceAll(':', ''), 'hex');
+    return {
+      packageName,
+      fingerprint: fingerprint.toUpperCase(),
+      // Android doesn't use https://<domain> as the origin: it names the APP, by
+      // the hash of the certificate it was signed with.
+      origin: `android:apk-key-hash:${hash.toString('base64url')}`,
+    };
+  });

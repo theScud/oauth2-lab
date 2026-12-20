@@ -27,4 +27,16 @@ enum LabConfig {
     static let redirectURI = "com.oauthlab.demo:/callback"
 
     static let scope = "profile notes:read"
+
+    // MARK: Passkey tab
+
+    /// Passkeys only work with a real HTTPS domain that lists this app in its
+    /// /.well-known/apple-app-site-association, so this tab always uses the hosted
+    /// servers, whatever `useHostedServers` says.
+    static let passkeyAuthServer = URL(string: "https://oauth2-lab-2d8c6b-as.onrender.com")!
+    static let passkeyResourceServer = URL(string: "https://oauth2-lab-2d8c6b-rs.onrender.com")!
+
+    /// The passkey's "relying party": the domain it belongs to. Must also appear in
+    /// the app's entitlement as webcredentials:<domain> (see Project.swift).
+    static let relyingPartyID = passkeyAuthServer.host()!
 }

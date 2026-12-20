@@ -11,7 +11,8 @@
 //    POST /api/notes         notes:write     body: {"text": "..."}
 // ============================================================================
 import { serve, sendJson, readJsonOrForm, basicAuthHeader, logger, short } from './shared/http.js';
-import { AS_URL, PORTS } from './shared/config.js';
+import { AS_URL, RS_URL, PORTS } from './shared/config.js';
+import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
 
 const log = logger('RS');
 const REALM = 'notes-api';
@@ -66,43 +67,80 @@ export const server = serve('RS', PORTS.RS, async (req, res, url) => {
 });
 
 // ---------------------------------------------------------------------------
-// Bearer token check (RFC 6750). Returns the token info, or sends an error
-// response and returns null.
+// Token check (RFC 6750 Bearer + RFC 9449 DPoP). Returns the token info, or
+// sends an error response and returns null.
 //
-//   no token          -> 401 + WWW-Authenticate: Bearer realm="..."
-//   bad/expired token -> 401 + error="invalid_token"         (client: get a new token)
-//   missing scope     -> 403 + error="insufficient_scope"    (client: ask user for more)
+//   no token                 -> 401 + WWW-Authenticate                (client: get a token)
+//   bad/expired token        -> 401 + error="invalid_token"           (client: get a new token)
+//   DPoP-bound token without
+//     a valid proof           -> 401 + DPoP error="invalid_dpop_proof" (client: sign a proper proof)
+//   missing scope            -> 403 + error="insufficient_scope"      (client: ask user for more)
 // ---------------------------------------------------------------------------
+const challenge = (scheme, error, description) => {
+  const params = [`realm="${REALM}"`];
+  if (error) params.push(`error="${error}"`);
+  if (description) params.push(`error_description="${description.replaceAll('"', "'")}"`);
+  if (scheme === 'DPoP') params.push('algs="ES256"');
+  return `${scheme} ${params.join(', ')}`;
+};
+
 async function requireToken(req, res, requiredScope) {
   const where = `${req.method} ${req.url}`;
-  const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
+  const match = /^(Bearer|DPoP)\s+(\S+)$/i.exec(req.headers.authorization ?? '');
   if (!match) {
     log(`${where} -> 401 no token`);
-    sendJson(res, 401, { error: 'unauthorized', error_description: 'Send "Authorization: Bearer <access_token>"' }, {
-      'WWW-Authenticate': `Bearer realm="${REALM}"`,
+    sendJson(res, 401, { error: 'unauthorized', error_description: 'Send "Authorization: Bearer <token>" or "Authorization: DPoP <token>" with a DPoP proof' }, {
+      'WWW-Authenticate': `${challenge('Bearer')}, ${challenge('DPoP')}`,
+    });
+    return null;
+  }
+  const scheme = match[1].toLowerCase() === 'dpop' ? 'DPoP' : 'Bearer';
+  const token = match[2];
+
+  const info = await introspect(token);
+  if (!info.active) {
+    log(`${where} -> 401 invalid token ${short(token)}`);
+    sendJson(res, 401, { error: 'invalid_token', error_description: 'Token is invalid, expired or revoked' }, {
+      'WWW-Authenticate': challenge(scheme, 'invalid_token', 'The access token is invalid or expired'),
     });
     return null;
   }
 
-  const info = await introspect(match[1]);
-  if (!info.active) {
-    log(`${where} -> 401 invalid token ${short(match[1])}`);
-    sendJson(res, 401, { error: 'invalid_token', error_description: 'Token is invalid, expired or revoked' }, {
-      'WWW-Authenticate': `Bearer realm="${REALM}", error="invalid_token", error_description="The access token is invalid or expired"`,
-    });
-    return null;
+  // DPoP: a token bound to a key (cnf.jkt) is only accepted together with a
+  // fresh proof signed by that key. A copied token alone gets nowhere.
+  const boundJkt = info.cnf?.jkt;
+  if (boundJkt || scheme === 'DPoP') {
+    const reject = (error, description) => {
+      log(`${where} -> 401 DPoP: ${description}`);
+      sendJson(res, 401, { error, error_description: description }, { 'WWW-Authenticate': challenge('DPoP', error, description) });
+      return null;
+    };
+    if (!boundJkt) return reject('invalid_token', 'This token is not DPoP-bound: send it with the Bearer scheme');
+    if (scheme !== 'DPoP') return reject('invalid_token', 'This token is DPoP-bound: send "Authorization: DPoP <token>" plus a DPoP proof');
+
+    let proof;
+    try {
+      const path = new URL(req.url, RS_URL).pathname;
+      proof = verifyDPoPProof(req.headers.dpop, { method: req.method, url: RS_URL + path, accessToken: token });
+    } catch (err) {
+      if (err instanceof DPoPError) return reject('invalid_dpop_proof', err.message);
+      throw err;
+    }
+    if (proof.jkt !== boundJkt) {
+      return reject('invalid_dpop_proof', 'Proof is signed by a different key than the one this token is bound to');
+    }
   }
 
   const scopes = info.scope.split(' ');
   if (!scopes.includes(requiredScope)) {
     log(`${where} -> 403 token has [${info.scope}], needs ${requiredScope}`);
     sendJson(res, 403, { error: 'insufficient_scope', error_description: `This endpoint requires scope "${requiredScope}"` }, {
-      'WWW-Authenticate': `Bearer realm="${REALM}", error="insufficient_scope", scope="${requiredScope}"`,
+      'WWW-Authenticate': `${challenge(scheme, 'insufficient_scope')}, scope="${requiredScope}"`,
     });
     return null;
   }
 
-  log(`${where} -> allowed (sub=${info.sub ?? '(none)'}, client=${info.client_id}, scope=[${info.scope}])`);
+  log(`${where} -> allowed (sub=${info.sub ?? '(none)'}, client=${info.client_id}, scope=[${info.scope}]${boundJkt ? ', DPoP ok' : ''})`);
   return info;
 }
 

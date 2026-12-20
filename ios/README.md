@@ -1,4 +1,9 @@
-# PKCE Demo — iOS public client
+# OAuth Lab — iOS public client
+
+Three tabs: **PKCE** (bearer tokens), **DPoP** (tokens bound to a key on the phone, lesson 09)
+and **Passkey** (native login with no web page, lesson 10).
+
+## PKCE tab
 
 A SwiftUI app that logs in to the OAuth Lab as `demo-public-app`, a **public client with
 no client secret**. PKCE is the only thing proving the app that redeems the code is the
@@ -34,10 +39,28 @@ Watch the `[AS]` lines in the `npm start` terminal while you do these.
 
 | File | What's in it |
 |------|--------------|
-| `Sources/LabConfig.swift` | client_id, endpoints, redirect URI. Note: no secret. |
-| `Sources/PKCE.swift` | verifier (`SecRandomCopyBytes`) and S256 challenge (`CryptoKit.SHA256`) |
-| `Sources/OAuthFlow.swift` | Steps 1–6, the attack modes, the token request without a secret |
-| `Sources/ContentView.swift` | UI |
+| `Sources/Shared/LabConfig.swift` | client_id, endpoints, redirect URI, hosted vs local. Note: no secret. |
+| `Sources/Shared/AuthorizationRequest.swift` | Steps 1–3, shared by both tabs |
+| `Sources/PKCE/PKCE.swift` | verifier (`SecRandomCopyBytes`) and S256 challenge (`CryptoKit.SHA256`) |
+| `Sources/PKCE/PKCEFlow.swift` | Steps 4–6 with bearer tokens, and the PKCE attack modes |
+| `Sources/DPoP/DPoPKey.swift` | P-256 key pair, JWK thumbprint, signing DPoP proofs |
+| `Sources/DPoP/DPoPFlow.swift` | Token request with a proof, API calls with proofs, the DPoP attacks |
+| `Sources/Passkey/PasskeyAuthenticator.swift` | async wrapper around `ASAuthorizationController` (create / sign with a passkey) |
+| `Sources/Passkey/PasskeyFlow.swift` | Passkey registration, `/authorize-challenge` login, token request |
+
+## DPoP tab
+
+| Button | Expected |
+|---|---|
+| Log in with OAuth Lab (DPoP) | `token_type: "DPoP"`, bound to the key's thumbprint |
+| GET … (with proof) | 200. Each call signs a fresh proof. |
+| Attacker uses the stolen token | 401: proof signed by a different key |
+| Send the token as Bearer | 401: bound tokens can't be downgraded |
+| Replay the last proof | 401: `jti` already used |
+| Proof made for another URL | 401: `htu` mismatch |
+| Generate new key | Your own token becomes unusable: you're the thief now |
+
+After pulling new files, run `tuist generate` again: the Xcode project lists files explicitly.
 
 ## Native-app details worth knowing (RFC 8252)
 
@@ -53,3 +76,20 @@ Watch the `[AS]` lines in the `npm start` terminal while you do these.
   real domain, so the lab doesn't use them.
 - **`.ephemeral` browser session:** no cookies shared with Safari, and no
   "wants to use … to sign in" prompt.
+
+## Passkey tab
+
+Native login for a first-party app: no web page, no password, no client secret (lesson 10).
+It always uses the hosted servers, because passkeys need a real HTTPS domain.
+
+Setup (needs a **paid** Apple Developer team; free teams can't use Associated Domains):
+
+1. Render dashboard → `oauth2-lab-2d8c6b-as` → Environment: `APPLE_APP_IDS=<TEAM ID>.com.oauthlab.demo`.
+2. `TUIST_TEAM_ID=<TEAM ID> tuist generate`, then run.
+3. Simulator: Features → Face ID → Enrolled.
+
+| Button | Expected |
+|---|---|
+| Create a passkey for this account | Face ID sheet, then `registered: true` |
+| Sign in with passkey | `insufficient_authorization` → Face ID → `authorization_code` → access token |
+| GET /api/profile | 200 |

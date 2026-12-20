@@ -1,8 +1,8 @@
 import AuthenticationServices
 import SwiftUI
 
-struct ContentView: View {
-    @State private var flow = OAuthFlow()
+struct PKCEView: View {
+    @State private var flow = PKCEFlow()
     @Environment(\.webAuthenticationSession) private var webAuthenticationSession
 
     var body: some View {
@@ -35,7 +35,7 @@ struct ContentView: View {
                     .disabled(!flow.canReplay)
                 }
 
-                Section("Access token") {
+                Section("Access token (Bearer)") {
                     if let token = flow.accessToken {
                         Text(token)
                             .font(.caption.monospaced())
@@ -48,21 +48,7 @@ struct ContentView: View {
                     }
                 }
 
-                Section {
-                    if flow.log.isEmpty {
-                        Text("Tap “Log in with OAuth Lab” to start.").foregroundStyle(.secondary)
-                    }
-                    ForEach(Array(flow.log.enumerated()), id: \.element.id) { index, entry in
-                        LogRow(number: index + 1, entry: entry)
-                    }
-                } header: {
-                    HStack {
-                        Text("Flow log")
-                        Spacer()
-                        Button("Clear") { flow.clear() }
-                            .font(.caption)
-                    }
-                }
+                FlowLogSection(log: flow.log, placeholder: "Tap “Log in with OAuth Lab” to start.")
             }
             .navigationTitle("PKCE Demo")
             .disabled(flow.isBusy)
@@ -70,34 +56,6 @@ struct ContentView: View {
     }
 }
 
-private struct LogRow: View {
-    let number: Int
-    let entry: LogEntry
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("\(number). \(entry.title)")
-                .font(.subheadline.bold())
-                .foregroundStyle(color)
-            if !entry.detail.isEmpty {
-                Text(entry.detail)
-                    .font(.caption2.monospaced())
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private var color: Color {
-        switch entry.kind {
-        case .info: .primary
-        case .success: .green
-        case .failure: .red
-        case .attack: .purple
-        }
-    }
-}
-
 #Preview {
-    ContentView()
+    PKCEView()
 }

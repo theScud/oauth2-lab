@@ -105,3 +105,5 @@ Pick one or more. Each is a real step up and uses only `node:crypto`.
 
 Tip: read RFC 6749 sections 4.1 and 10 now. After this lab, most of it will read as
 familiar.
+
+Next: [09 · DPoP](09-dpop.md)

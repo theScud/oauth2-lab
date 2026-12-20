@@ -14,6 +14,11 @@ services:
     healthCheckPath: /.well-known/oauth-authorization-server
     envVars:
       - { key: NODE_VERSION, value: "22" }
+      # "<Apple TEAM ID>.com.oauthlab.demo" for the iOS Passkey tab (lesson 10).
+      # sync: false = set its value in the Render dashboard, not in this public file.
+      - { key: APPLE_APP_IDS, sync: false }
+      # The Android app (android/), signed with the lab's committed debug key. Lesson 10.
+      - { key: ANDROID_APPS, value: "com.oauthlab.demo=F5:A1:8D:4D:CA:D3:24:95:3A:96:98:51:DD:B1:A9:34:D5:17:B4:EE:B2:81:F8:CD:4E:86:10:02:32:36:29:BB" }
       - { key: LAB_DEBUG, value: "false" }
       - { key: AS_URL, value: https://oauth2-lab-2d8c6b-as.onrender.com }
       - { key: RS_URL, value: https://oauth2-lab-2d8c6b-rs.onrender.com }

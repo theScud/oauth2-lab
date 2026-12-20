@@ -12,12 +12,21 @@
 //    POST /revoke                                 RFC 7009
 //    GET  /.well-known/oauth-authorization-server RFC 8414        (discovery metadata)
 //    GET  /debug                                  (lab only: peek at every code/token in memory)
+//
+//  Passkey login for first-party native apps (lesson 10):
+//    POST /passkey/register/options               start registering a passkey (WebAuthn "create")
+//    POST /passkey/register                       finish: store the passkey's public key
+//    POST /authorize-challenge                    draft-ietf-oauth-first-party-apps: login with no browser
+//    GET  /.well-known/apple-app-site-association lets the iOS app use this domain for passkeys
+//    GET  /.well-known/assetlinks.json            the same, for the Android app
 // ============================================================================
 import {
   serve, readForm, sendJson, sendHtml, redirect, randomToken, sha256base64url,
   escapeHtml, parseBasicAuth, safeEqual, page, logger, short,
 } from './shared/http.js';
-import { AS_URL, CLIENT_URL, PORTS, DEBUG_PAGE_ENABLED } from './shared/config.js';
+import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
+import { verifyRegistration, verifyAssertion, WebAuthnError } from './shared/webauthn.js';
+import { AS_URL, CLIENT_URL, PORTS, DEBUG_PAGE_ENABLED, APPLE_APP_IDS, ANDROID_APPS } from './shared/config.js';
 
 const log = logger('AS');
 const now = () => Math.floor(Date.now() / 1000);
@@ -49,6 +58,10 @@ const clients = new Map(
       ],
       allowedScopes: ['profile', 'notes:read'],
       grants: ['authorization_code'],
+      // Our own app, published by the same organisation as this AS. Only such
+      // apps may log users in natively (/authorize-challenge). A third-party app
+      // must use the browser: it should never see your login screen's inputs.
+      firstParty: true,
     },
     {
       id: 'report-bot',
@@ -88,6 +101,9 @@ const SCOPE_DESCRIPTIONS = {
 const authCodes = new Map(); // code  -> { clientId, userId, redirectUri, scopes, codeChallenge, expiresAt }
 const accessTokens = new Map(); // token -> { clientId, userId, scopes, expiresAt, grantId }
 const refreshTokens = new Map(); // token -> { clientId, userId, scopes, grantId }
+const passkeys = new Map(); // credential id (base64url) -> { userId, publicKeyJwk, signCount, createdAt }
+const pendingRegistrations = new Map(); // registration_session -> { userId, challenge, expiresAt }
+const authSessions = new Map(); // auth_session -> { clientId, scopes, codeChallenge, challenge, expiresAt }
 // grantId ties together every token that descends from ONE user approval,
 // across refresh rotations. Useful for revoking a whole "session" at once.
 
@@ -103,6 +119,11 @@ export const server = serve('AS', PORTS.AS, async (req, res, url) => {
     case 'POST /token': return token(req, res, await readForm(req));
     case 'POST /introspect': return introspect(req, res, await readForm(req));
     case 'POST /revoke': return revoke(req, res, await readForm(req));
+    case 'GET /.well-known/apple-app-site-association': return appleAppSiteAssociation(res);
+    case 'GET /.well-known/assetlinks.json': return assetLinks(res);
+    case 'POST /passkey/register/options': return passkeyRegisterOptions(res, await readForm(req));
+    case 'POST /passkey/register': return passkeyRegister(res, await readForm(req));
+    case 'POST /authorize-challenge': return authorizeChallenge(res, await readForm(req));
     case 'GET /debug': return DEBUG_PAGE_ENABLED ? debug(res) : sendJson(res, 404, { error: 'not_found' });
     default: return sendJson(res, 404, { error: 'not_found' });
   }
@@ -245,11 +266,24 @@ async function token(req, res, p) {
   if (!client.grants.includes(p.grant_type)) {
     return oauthError(res, 400, 'unauthorized_client', `${client.id} is not allowed to use ${p.grant_type}`);
   }
-  return handler(res, client, p);
+
+  // DPoP (RFC 9449): if the client sent a proof, the tokens we issue get bound
+  // to the proof's key. Without a proof they're ordinary bearer tokens.
+  let dpop = null;
+  if (req.headers.dpop) {
+    try {
+      dpop = verifyDPoPProof(req.headers.dpop, { method: 'POST', url: `${AS_URL}/token` });
+    } catch (err) {
+      if (err instanceof DPoPError) return oauthError(res, 400, 'invalid_dpop_proof', err.message);
+      throw err;
+    }
+    log(`valid DPoP proof from key jkt=${short(dpop.jkt)}`);
+  }
+  return handler(res, client, p, dpop);
 }
 
 // --- grant_type=authorization_code (RFC 6749 §4.1.3 + RFC 7636 §4.6) ---
-function grantAuthorizationCode(res, client, p) {
+function grantAuthorizationCode(res, client, p, dpop) {
   const entry = authCodes.get(p.code);
   // Single use: burn the code immediately, even if a check below fails.
   authCodes.delete(p.code);
@@ -258,6 +292,8 @@ function grantAuthorizationCode(res, client, p) {
   if (entry.expiresAt < now()) return oauthError(res, 400, 'invalid_grant', 'Authorization code expired');
   if (entry.clientId !== client.id) return oauthError(res, 400, 'invalid_grant', 'Code was issued to a different client');
   // The code is bound to the redirect_uri used to obtain it.
+  // (Codes from /authorize-challenge never travelled through a redirect: there,
+  // redirectUri is undefined and the request must not send one either.)
   if (entry.redirectUri !== p.redirect_uri) return oauthError(res, 400, 'invalid_grant', 'redirect_uri does not match the authorization request');
 
   // PKCE: prove you are the same party that started the flow.
@@ -273,11 +309,12 @@ function grantAuthorizationCode(res, client, p) {
     scopes: entry.scopes,
     grantId: randomToken(8),
     withRefreshToken: client.grants.includes('refresh_token'),
+    jkt: dpop?.jkt,
   });
 }
 
 // --- grant_type=refresh_token (RFC 6749 §6) ---
-function grantRefreshToken(res, client, p) {
+function grantRefreshToken(res, client, p, dpop) {
   const entry = refreshTokens.get(p.refresh_token);
   if (!entry || entry.clientId !== client.id) {
     return oauthError(res, 400, 'invalid_grant', 'Unknown or revoked refresh token');
@@ -287,6 +324,12 @@ function grantRefreshToken(res, client, p) {
   const requested = p.scope ? parseScope(p.scope) : entry.scopes;
   const widened = requested.filter((s) => !entry.scopes.includes(s));
   if (widened.length) return oauthError(res, 400, 'invalid_scope', `Cannot add scopes on refresh: ${widened.join(' ')}`);
+
+  // A refresh token issued with DPoP only works with a proof from the same key,
+  // so a stolen refresh token is as useless as a stolen access token.
+  if (entry.jkt && dpop?.jkt !== entry.jkt) {
+    return oauthError(res, 400, 'invalid_grant', 'Refresh token is DPoP-bound: send a DPoP proof signed by the same key');
+  }
 
   // Rotation: every refresh token is single-use. A stolen-and-replayed one
   // will fail (and see lesson 06's exercise on reuse detection).
@@ -300,37 +343,39 @@ function grantRefreshToken(res, client, p) {
     refreshScopes: entry.scopes, // the new refresh token keeps the ORIGINAL grant's scope
     grantId: entry.grantId,
     withRefreshToken: true,
+    jkt: entry.jkt ?? dpop?.jkt,
   });
 }
 
 // --- grant_type=client_credentials (RFC 6749 §4.4) ---
-function grantClientCredentials(res, client, p) {
+function grantClientCredentials(res, client, p, dpop) {
   const requested = p.scope ? parseScope(p.scope) : client.allowedScopes;
   const notAllowed = requested.filter((s) => !client.allowedScopes.includes(s));
   if (notAllowed.length) return oauthError(res, 400, 'invalid_scope', `Not allowed for this client: ${notAllowed.join(' ')}`);
 
   // No user, so no refresh token: the client can just ask again with its credentials.
-  return issueTokens(res, { clientId: client.id, userId: null, scopes: requested, grantId: randomToken(8), withRefreshToken: false });
+  return issueTokens(res, { clientId: client.id, userId: null, scopes: requested, grantId: randomToken(8), withRefreshToken: false, jkt: dpop?.jkt });
 }
 
-function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, grantId, withRefreshToken }) {
+function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, grantId, withRefreshToken, jkt }) {
   // Opaque tokens: random strings that mean nothing on their own. The resource
   // server must ask us (introspection) what they mean. Lesson 05 compares with JWTs.
   const accessToken = randomToken();
-  accessTokens.set(accessToken, { clientId, userId, scopes, expiresAt: now() + ACCESS_TOKEN_TTL, grantId });
+  // jkt = thumbprint of the client's DPoP key. Set = sender-constrained token, unset = plain bearer token.
+  accessTokens.set(accessToken, { clientId, userId, scopes, expiresAt: now() + ACCESS_TOKEN_TTL, grantId, jkt });
 
   const body = {
     access_token: accessToken,
-    token_type: 'Bearer',
+    token_type: jkt ? 'DPoP' : 'Bearer',
     expires_in: ACCESS_TOKEN_TTL,
     scope: scopes.join(' '),
   };
   if (withRefreshToken) {
     const refreshToken = randomToken();
-    refreshTokens.set(refreshToken, { clientId, userId, scopes: refreshScopes, grantId });
+    refreshTokens.set(refreshToken, { clientId, userId, scopes: refreshScopes, grantId, jkt });
     body.refresh_token = refreshToken;
   }
-  log(`issued access token ${short(accessToken)} to ${clientId} for ${userId ?? '(no user)'} [${body.scope}]`);
+  log(`issued ${body.token_type} access token ${short(accessToken)} to ${clientId} for ${userId ?? '(no user)'} [${body.scope}]${jkt ? ` bound to jkt=${short(jkt)}` : ''}`);
   sendJson(res, 200, body, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
 }
 
@@ -354,7 +399,8 @@ function introspect(req, res, p) {
     client_id: t.clientId,
     ...(t.userId && { sub: t.userId }), // "subject" = the user. Absent for machine tokens.
     exp: t.expiresAt,
-    token_type: 'Bearer',
+    token_type: t.jkt ? 'DPoP' : 'Bearer',
+    ...(t.jkt && { cnf: { jkt: t.jkt } }), // "confirmation": the key the caller must prove it holds
   });
 }
 
@@ -379,6 +425,207 @@ function revoke(req, res, p) {
   }
   // Always 200 — even for unknown tokens — so the endpoint can't be used to probe tokens.
   res.writeHead(200).end();
+}
+
+// ============================================================================
+//  5. PASSKEYS + NATIVE LOGIN  (lesson 10)
+//
+//  OAuth's normal rule: the user types credentials into the AS's own web page,
+//  never into the app. A FIRST-PARTY app (same company as the AS) may log in
+//  natively instead — draft-ietf-oauth-first-party-apps defines how:
+//
+//    app ── POST /authorize-challenge (client_id, scope, PKCE) ──────────► AS
+//    app ◄── 400 insufficient_authorization + auth_session + passkey challenge
+//    app:    Face ID → the passkey signs the challenge
+//    app ── POST /authorize-challenge (auth_session + signed assertion) ─► AS
+//    app ◄── 200 { authorization_code }
+//    app ── POST /token (code + code_verifier) — the ordinary token request
+//
+//  No browser, no redirect, no client secret, no password.
+// ============================================================================
+
+// Passkeys are scoped to a domain: the "relying party ID". Ours is the AS's hostname.
+const RP = {
+  id: new URL(AS_URL).hostname,
+  // Every origin a passkey response may come from: our own website, and each Android app we vouch for.
+  origins: [new URL(AS_URL).origin, ...ANDROID_APPS.map((a) => a.origin)],
+  name: 'OAuth Lab',
+};
+const CHALLENGE_TTL = 120;
+
+// The WebAuthn "user handle": an opaque, stable id for the account, stored in
+// the passkey. Same user -> same handle, so re-registering replaces the
+// device's old passkey instead of piling up duplicates. Must not contain
+// personal data, hence a hash.
+const userHandle = (userId) => sha256base64url(`oauth2-lab user:${userId}`).slice(0, 22);
+
+function appleAppSiteAssociation(res) {
+  // iOS fetches this before letting an app with the entitlement
+  // "webcredentials:<our domain>" create or use passkeys for our domain.
+  // That's what stops a random app from asking for YOUR passkeys.
+  sendJson(res, 200, { webcredentials: { apps: APPLE_APP_IDS } });
+}
+
+// Android's version of apple-app-site-association (Digital Asset Links).
+// Credential Manager fetches it to check this app may use our domain's passkeys.
+function assetLinks(res) {
+  sendJson(res, 200, ANDROID_APPS.map((a) => ({
+    relation: ['delegate_permission/common.get_login_creds'],
+    target: { namespace: 'android_app', package_name: a.packageName, sha256_cert_fingerprints: [a.fingerprint] },
+  })));
+}
+
+// --- Registration, step 1: who are you, and here's a challenge ---
+// A passkey is added to an account that already exists, so the user proves who
+// they are first. Here with the lab password; a real app does this right after
+// a normal sign-in, or at sign-up.
+function passkeyRegisterOptions(res, p) {
+  const user = users.get(p.username);
+  if (!user || !safeEqual(user.password, p.password ?? '')) {
+    return sendJson(res, 401, { error: 'access_denied', error_description: 'Invalid username or password' });
+  }
+  const session = randomToken(16);
+  const challenge = randomToken();
+  pendingRegistrations.set(session, { userId: p.username, challenge, expiresAt: now() + CHALLENGE_TTL });
+  log(`passkey registration started for ${p.username}, challenge ${short(challenge)}`);
+  // The same fields a browser would pass to navigator.credentials.create().
+  sendJson(res, 200, {
+    registration_session: session,
+    challenge,
+    rp: { id: RP.id, name: RP.name },
+    user: { id: userHandle(p.username), name: p.username },
+    pub_key_cred_params: [{ type: 'public-key', alg: -7 }], // ES256
+    user_verification: 'required',
+    attestation: 'none',
+  }, { 'Cache-Control': 'no-store' });
+}
+
+// --- Registration, step 2: store the public key ---
+function passkeyRegister(res, p) {
+  const pending = pendingRegistrations.get(p.registration_session);
+  pendingRegistrations.delete(p.registration_session); // single use, like every challenge
+  if (!pending || pending.expiresAt < now()) {
+    return sendJson(res, 400, { error: 'invalid_request', error_description: 'Unknown or expired registration_session' });
+  }
+  let credential;
+  try {
+    credential = verifyRegistration({
+      challenge: pending.challenge,
+      rpId: RP.id,
+      origins: RP.origins,
+      credentialId: p.credential_id,
+      clientDataJSON: p.client_data_json,
+      attestationObject: p.attestation_object,
+    });
+  } catch (err) {
+    if (!(err instanceof WebAuthnError)) throw err;
+    log(`passkey registration rejected: ${err.message}`);
+    return sendJson(res, 400, { error: 'invalid_request', error_description: err.message });
+  }
+  passkeys.set(credential.credentialId, {
+    userId: pending.userId,
+    publicKeyJwk: credential.publicKeyJwk,
+    signCount: credential.signCount,
+    createdAt: Date.now(),
+  });
+  log(`passkey ${short(credential.credentialId)} registered for ${pending.userId} (public key only)`);
+  sendJson(res, 200, { registered: true, credential_id: credential.credentialId, user: pending.userId });
+}
+
+// --- The Authorization Challenge Endpoint (draft-ietf-oauth-first-party-apps §5) ---
+function challengeError(res, status, error, description, extra = {}) {
+  log(`-> ${status} ${error}: ${description}`);
+  sendJson(res, status, { error, error_description: description, ...extra }, { 'Cache-Control': 'no-store' });
+}
+
+function authorizeChallenge(res, p) {
+  log(`POST /authorize-challenge ${p.auth_session ? `auth_session=${short(p.auth_session)}` : `client_id=${p.client_id}`}`);
+  return p.auth_session ? finishChallenge(res, p) : startChallenge(res, p);
+}
+
+// Round 1: the app says what it wants. Same checks as /authorize, minus redirect_uri.
+function startChallenge(res, p) {
+  const client = clients.get(p.client_id);
+  if (!client) return challengeError(res, 401, 'invalid_client', `Unknown client_id "${p.client_id ?? ''}"`);
+  if (!client.firstParty) {
+    // The draft's escape hatch: "go use the browser". Third-party apps always get this.
+    return challengeError(res, 400, 'redirect_to_web', `${client.id} is not a first-party app; use ${AS_URL}/authorize`);
+  }
+  const scopes = parseScope(p.scope);
+  const notAllowed = scopes.filter((s) => !client.allowedScopes.includes(s));
+  if (scopes.length === 0 || notAllowed.length) return challengeError(res, 400, 'invalid_scope', `Not allowed for this client: ${notAllowed.join(' ') || '(no scope)'}`);
+  // PKCE still matters: it ties the code we hand out here to the app that asked.
+  if (!p.code_challenge || p.code_challenge_method !== 'S256') {
+    return challengeError(res, 400, 'invalid_request', 'code_challenge with code_challenge_method=S256 is required');
+  }
+
+  const authSession = randomToken(16);
+  const challenge = randomToken();
+  authSessions.set(authSession, {
+    clientId: client.id,
+    scopes,
+    codeChallenge: p.code_challenge,
+    challenge,
+    expiresAt: now() + CHALLENGE_TTL,
+  });
+  log(`auth_session ${short(authSession)} opened for ${client.id}, asking for a passkey`);
+  // "insufficient_authorization" = not an error really: "I need more from the user".
+  // The draft leaves the HOW to the AS; ours asks for a passkey assertion.
+  challengeError(res, 400, 'insufficient_authorization', 'Sign the challenge with a passkey', {
+    auth_session: authSession,
+    passkey: { challenge, rp_id: RP.id, user_verification: 'required', timeout: CHALLENGE_TTL * 1000 },
+  });
+}
+
+// Round 2: the app comes back with the signed challenge.
+function finishChallenge(res, p) {
+  const session = authSessions.get(p.auth_session);
+  authSessions.delete(p.auth_session); // one attempt per challenge: a replayed assertion finds nothing
+  if (!session || session.expiresAt < now()) {
+    return challengeError(res, 400, 'invalid_session', 'Unknown, used or expired auth_session; start again');
+  }
+  if (p.client_id && p.client_id !== session.clientId) {
+    return challengeError(res, 400, 'invalid_session', 'auth_session belongs to another client');
+  }
+
+  const stored = passkeys.get(p.credential_id);
+  if (!stored) {
+    return challengeError(res, 400, 'access_denied',
+      'No passkey with this id is registered here. (On the hosted lab a restart forgets every passkey: register again.)');
+  }
+  try {
+    const { signCount } = verifyAssertion({
+      challenge: session.challenge,
+      rpId: RP.id,
+      origins: RP.origins,
+      stored,
+      clientDataJSON: p.client_data_json,
+      authenticatorData: p.authenticator_data,
+      signature: p.signature,
+    });
+    stored.signCount = signCount;
+  } catch (err) {
+    if (!(err instanceof WebAuthnError)) throw err;
+    return challengeError(res, 400, 'access_denied', `Passkey check failed: ${err.message}`);
+  }
+  // The passkey's user handle, if sent, must agree with the account we stored.
+  if (p.user_handle && p.user_handle !== userHandle(stored.userId)) {
+    return challengeError(res, 400, 'access_denied', 'user_handle does not match the passkey');
+  }
+
+  // Same kind of code /authorize issues, just delivered in a response body
+  // instead of a redirect. The token request that follows is unchanged.
+  const code = randomToken();
+  authCodes.set(code, {
+    clientId: session.clientId,
+    userId: stored.userId,
+    redirectUri: undefined,
+    scopes: session.scopes,
+    codeChallenge: session.codeChallenge,
+    expiresAt: now() + CODE_TTL,
+  });
+  log(`passkey ${short(p.credential_id)} verified: ${stored.userId}; issued code ${short(code)} -> ${session.clientId}`);
+  sendJson(res, 200, { authorization_code: code }, { 'Cache-Control': 'no-store' });
 }
 
 // ============================================================================
@@ -455,6 +702,8 @@ function metadata(res) {
     response_types_supported: ['code'],
     grant_types_supported: Object.keys(grantHandlers),
     code_challenge_methods_supported: ['S256'],
+    dpop_signing_alg_values_supported: ['ES256'],
+    authorization_challenge_endpoint: `${AS_URL}/authorize-challenge`, // draft-ietf-oauth-first-party-apps
     token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
     scopes_supported: Object.keys(SCOPE_DESCRIPTIONS),
   });
@@ -476,6 +725,8 @@ function debug(res) {
       <h3>Access tokens</h3>
       ${table(['token', 'client', 'user', 'scopes', 'expires in', 'grant'], accessTokens, (v) => [v.clientId, v.userId ?? '(none)', v.scopes.join(' '), ttl(v.expiresAt), v.grantId])}
       <h3>Refresh tokens</h3>
-      ${table(['token', 'client', 'user', 'scopes', 'grant'], refreshTokens, (v) => [v.clientId, v.userId, v.scopes.join(' '), v.grantId])}`,
+      ${table(['token', 'client', 'user', 'scopes', 'grant'], refreshTokens, (v) => [v.clientId, v.userId, v.scopes.join(' '), v.grantId])}
+      <h3>Passkeys (public keys only — the private keys never leave the devices)</h3>
+      ${table(['credential id', 'user', 'signCount', 'registered'], passkeys, (v) => [v.userId, String(v.signCount), new Date(v.createdAt).toISOString()])}`,
   }));
 }

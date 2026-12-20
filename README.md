@@ -41,7 +41,7 @@ Other commands:
 
 ```bash
 npm run bot        # machine-to-machine client (needs npm start running)
-npm test           # executable spec: 13 small OAuth facts as tests
+npm test           # executable spec: small OAuth facts as tests
 npm run as         # run one server on its own (also: rs, client)
 ACCESS_TOKEN_TTL=20 npm start   # short-lived tokens, for lesson 06
 ```
@@ -60,7 +60,9 @@ Work through these in order. Each lesson has concepts, a code tour, hands-on ste
 | 05 | [Tokens, scopes & the resource server](lessons/05-tokens-scopes-resource-server.md) | Bearer tokens, introspection vs JWT, 401 vs 403 |
 | 06 | [Refresh tokens](lessons/06-refresh-tokens.md) | Expiry, rotation, revocation, reuse detection |
 | 07 | [Client Credentials](lessons/07-client-credentials.md) | Machine-to-machine access |
-| 08 | [Security checklist & what's next](lessons/08-security-and-beyond.md) | OAuth 2.1, BCP, OIDC, DPoP, capstone projects |
+| 08 | [Security checklist & what's next](lessons/08-security-and-beyond.md) | OAuth 2.1, BCP, OIDC, capstone projects |
+| 09 | [DPoP](lessons/09-dpop.md) | Sender-constrained tokens: a stolen token is useless |
+| 10 | [Native login with passkeys](lessons/10-passkeys-native-login.md) | First-party apps: no web page, no secret, no password (WebAuthn + `/authorize-challenge`) |
 
 ## Code map
 
@@ -70,6 +72,10 @@ Work through these in order. Each lesson has concepts, a code tour, hands-on ste
 | `src/client.js` | Confidential web client | building the auth request, `state`, code exchange, refresh |
 | `src/resource-server.js` | Protected API | Bearer token validation, scopes, `WWW-Authenticate` |
 | `src/bot.js` | Machine client | Client Credentials grant |
+| `src/shared/dpop.js` | DPoP proof checks | used by both the AS and the RS |
+| `android/` | Android app: PKCE, DPoP and Passkey tabs (free to run) | [android/README.md](android/README.md) |
+| `src/shared/webauthn.js`, `cbor.js` | Passkey (WebAuthn) registration and login checks | lesson 10 |
+| `ios/` | iOS public client | PKCE tab and DPoP tab, see `ios/README.md` |
 | `src/shared/http.js` | Plumbing | nothing OAuth-specific; skim once |
 | `test/flow.test.js` | Executable spec | the rules, stated as assertions |
 
