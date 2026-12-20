@@ -1,0 +1,140 @@
+src/shared/config.js
+  s_36e191beccc65a::t_4d8b4dcf54e04a 48-63
+auth-sample/ios/Sources/Core/LabConfig.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-10,12-13,15-24
+  s_36e191beccc65a::t_4ce5c3a03403ab 11,14
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/auth/AuthApi.kt
+  s_36e191beccc65a::t_09e190055117d8 1-122
+auth-sample/ios/Sources/Auth/TokenManager.swift
+  s_36e191beccc65a::t_333573bba8b3c2 1-135
+auth-sample/android/.gitignore
+  s_36e191beccc65a::t_f0f9055472380d 1-6
+src/resource-server.js
+  s_36e191beccc65a::t_86eef3ee7742cb 12-18,21,40-46,48-50,53,60,69,86-125,144-146,168-174,177
+  s_36e191beccc65a::t_9c4d24c8e96c89 175-176,178
+auth-sample/ios/Project.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-21
+test/accounts.test.js
+  s_36e191beccc65a::t_23ed9b3cf15320 1-277
+auth-sample/android/app/src/main/AndroidManifest.xml
+  s_36e191beccc65a::t_f0f9055472380d 1-23
+auth-sample/ios/Sources/App/AppCoordinator.swift
+  s_36e191beccc65a::t_57a7d8d35b9e2e 1-65
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/core/Models.kt
+  s_36e191beccc65a::t_f0f9055472380d 1-92
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/auth/AuthCoordinator.kt
+  s_36e191beccc65a::t_09e190055117d8 1-159
+auth-sample/ios/Sources/App/OAuthLabAccountsApp.swift
+  s_36e191beccc65a::t_d758df3478b959 1-51
+auth-sample/android/gradle.properties
+  s_36e191beccc65a::t_f0f9055472380d 1-4
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/ui/DebugScreen.kt
+  s_36e191beccc65a::t_da2aea733c4598 55
+  s_36e191beccc65a::t_6ec6f7bb29569b 1-54,56-62
+auth-sample/ios/Sources/Features/Account/AccountView.swift
+  s_36e191beccc65a::t_570abf51814771 1-238
+auth-sample/android/gradle/wrapper/gradle-wrapper.properties
+  s_36e191beccc65a::t_f0f9055472380d 1-7
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/ui/Common.kt
+  s_36e191beccc65a::t_da2aea733c4598 7,56,58-63
+  s_36e191beccc65a::t_86905388a3b9e0 1-6,8-55,57
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/ui/AuthScreens.kt
+  s_36e191beccc65a::t_2d68505ab4bb8a 129
+  s_36e191beccc65a::t_86905388a3b9e0 1-3,6-52,54-128,130-154,156-196
+  s_36e191beccc65a::t_da2aea733c4598 4-5,53,155
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/auth/TokenManager.kt
+  s_36e191beccc65a::t_09e190055117d8 1-118
+auth-sample/android/app/src/main/res/xml/network_security_config.xml
+  s_36e191beccc65a::t_f0f9055472380d 1-8
+auth-sample/ios/Sources/Core/Keychain.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-42
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/core/HttpClient.kt
+  s_36e191beccc65a::t_f0f9055472380d 1-68
+auth-sample/ios/Sources/Core/Models.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-91
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/ui/HomeScreen.kt
+  s_36e191beccc65a::t_da2aea733c4598 71-127
+  s_36e191beccc65a::t_3214ed79df685d 1-70,128-136
+auth-sample/android/gradlew
+  s_36e191beccc65a::t_f0f9055472380d 1-252
+auth-sample/ios/Sources/Core/HTTPClient.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-58
+src/shared/totp.js
+  s_36e191beccc65a::t_8022a31fe02d2b 1-80
+auth-sample/ios/Sources/Core/NetworkLog.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-25
+auth-sample/android/settings.gradle.kts
+  s_36e191beccc65a::t_f0f9055472380d 1-16
+auth-sample/android/app/build.gradle.kts
+  s_36e191beccc65a::t_f0f9055472380d 1-38
+auth-sample/android/gradlew.bat
+  s_36e191beccc65a::t_f0f9055472380d 1-94
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/AppCoordinator.kt
+  s_36e191beccc65a::t_09e190055117d8 1-84
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/auth/Pkce.kt
+  s_36e191beccc65a::t_09e190055117d8 1-17
+auth-sample/ios/Sources/Features/Home/HomeView.swift
+  s_36e191beccc65a::t_570abf51814771 1-157
+.gitignore
+  s_36e191beccc65a::t_dfa4a96f27e15e 6-9
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/auth/ApiClient.kt
+  s_36e191beccc65a::t_09e190055117d8 1-21
+src/accounts.js
+  s_36e191beccc65a::t_007fc36d69fb33 72,76
+  s_36e191beccc65a::t_8022a31fe02d2b 1-71,73-75,77-135
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/core/SecureStore.kt
+  s_36e191beccc65a::t_f0f9055472380d 1-61
+auth-sample/ios/Sources/Features/Debug/DebugView.swift
+  s_36e191beccc65a::t_570abf51814771 1-56
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/ui/AccountScreen.kt
+  s_36e191beccc65a::t_2d68505ab4bb8a 153,202
+  s_36e191beccc65a::t_da2aea733c4598 146,193
+  s_36e191beccc65a::t_da682e25aacc37 1-145,147-152,154-192,194-201,203-229
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/LabConfig.kt
+  s_36e191beccc65a::t_6c3de9945db3a2 16,18
+  s_36e191beccc65a::t_f0f9055472380d 1-15,17,19-27
+auth-sample/ios/Sources/Auth/AuthAPI.swift
+  s_36e191beccc65a::t_333573bba8b3c2 1-135
+auth-sample/ios/Sources/Features/SignIn/AuthViews.swift
+  s_36e191beccc65a::t_d758df3478b959 1-222
+auth-sample/ios/Tuist.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-3
+auth-sample/ios/Sources/Auth/AuthCoordinator.swift
+  s_36e191beccc65a::t_57a7d8d35b9e2e 1-182
+auth-sample/android/build.gradle.kts
+  s_36e191beccc65a::t_f0f9055472380d 1-5
+auth-sample/ios/Sources/Auth/PKCE.swift
+  s_36e191beccc65a::t_5ea85b6e9b36bd 1-26
+src/auth-server.js
+  s_36e191beccc65a::t_bace2fa201fc6d 633-644,650-654,656-657,660-662,664,667,671-674,676,678-680,684-710,713-727,729,735-758,760-840,865-867,869-872,876,880,883,887-1051
+  s_36e191beccc65a::t_007fc36d69fb33 22-28,36-43,48,81-91,112,118,121-131,148,162-165,242-243,253,259,296,346-347,351-353,378-384,393,395-396,413-453,458-459,462,470,473,496-497,580-581,586-587,593,1129-1130
+  s_36e191beccc65a::t_b231ff9005a0b0 1052
+auth-sample/ios/Sources/Auth/APIClient.swift
+  s_36e191beccc65a::t_333573bba8b3c2 1-36
+README.md
+  s_36e191beccc65a::t_61d979487b660f 66,80-81
+auth-sample/README.md
+  s_36e191beccc65a::t_cc0772ebafc194 1-71
+auth-sample/android/app/src/main/java/com/oauthlab/accounts/MainActivity.kt
+  s_36e191beccc65a::t_ab15bd03f6558e 1-82
+lessons/10-passkeys-native-login.md
+  s_36e191beccc65a::t_07a73306e7c8c4 170-171
+lessons/11-accounts-and-sso.md
+  s_36e191beccc65a::t_3109557cde4379 1-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "dd6b3f0ef5bf752b02b26d38459d24aef3f6262d",
+  "prompts": {},
+  "sessions": {
+    "s_36e191beccc65a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d2d62a3-48ca-433b-9fbe-9b59854b86ac",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "theScud <sudeepkini@gmail.com>"
+    }
+  }
+}
