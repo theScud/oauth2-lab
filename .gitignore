@@ -3,3 +3,7 @@ node_modules/
 ios/*.xcodeproj/
 ios/*.xcworkspace/
 ios/Derived/
+auth-sample/ios/*.xcodeproj/
+auth-sample/ios/*.xcworkspace/
+auth-sample/ios/Derived/
+.heroflow-spike/

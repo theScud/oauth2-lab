@@ -45,3 +45,19 @@ export const ANDROID_APPS = (process.env.ANDROID_APPS ?? '').split(',').map((s) 
       origin: `android:apk-key-hash:${hash.toString('base64url')}`,
     };
   });
+
+// Single sign-on across services (lesson 11). One login at the AS; each service
+// is a separate API "audience" with its own profile and notes. A token for one
+// service is refused by the others: it carries aud = that service's resource URI
+// (RFC 8707 resource indicators).
+export const SERVICES = [
+  { id: 'berlin', name: 'Notes Berlin' },
+  { id: 'singapore', name: 'Notes Singapore' },
+  { id: 'tokyo', name: 'Notes Tokyo' },
+].map((s) => ({ ...s, resource: `${RS_URL}/services/${s.id}` }));
+
+// The AS's own account API (contacts, authenticator setup) is a resource too.
+export const ACCOUNT_RESOURCE = `${AS_URL}/account`;
+
+// The dev outbox (GET /dev/outbox): stands in for real email and SMS delivery.
+export const OUTBOX_ENABLED = process.env.LAB_OUTBOX !== 'false';

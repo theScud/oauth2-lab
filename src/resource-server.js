@@ -9,9 +9,16 @@
 //    GET  /api/profile       profile
 //    GET  /api/notes         notes:read
 //    POST /api/notes         notes:write     body: {"text": "..."}
+//
+//  Per-service endpoints (lesson 11). Each service only accepts tokens issued
+//  FOR it (aud = ${RS_URL}/services/<id>), and keeps its own data per user.
+//    GET   /services/<id>/api/profile   profile
+//    PATCH /services/<id>/api/profile   profile      body: display_name, bio
+//    GET   /services/<id>/api/notes     notes:read
+//    POST  /services/<id>/api/notes     notes:write  body: text
 // ============================================================================
 import { serve, sendJson, readJsonOrForm, basicAuthHeader, logger, short } from './shared/http.js';
-import { AS_URL, RS_URL, PORTS } from './shared/config.js';
+import { AS_URL, RS_URL, PORTS, SERVICES } from './shared/config.js';
 import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
 
 const log = logger('RS');
@@ -30,17 +37,27 @@ const notes = new Map([
   ['bob', ['Can we fix it?']],
 ]);
 
+// Per service, per user ("<service>:<sub>"). Same person, different profile and notes in each.
+const serviceProfiles = new Map();
+const serviceNotes = new Map([
+  ['berlin:alice', ['Currywurst at Konnopke\'s', 'Museum Island on Sunday']],
+  ['singapore:alice', ['Chicken rice at Maxwell']],
+]);
+
 export const server = serve('RS', PORTS.RS, async (req, res, url) => {
+  const serviceRoute = /^\/services\/([a-z]+)\/api\/(profile|notes)$/.exec(url.pathname);
+  if (serviceRoute) return handleService(req, res, SERVICES.find((s) => s.id === serviceRoute[1]), serviceRoute[2]);
+
   switch (`${req.method} ${url.pathname}`) {
     case 'GET /api/profile': {
-      const token = await requireToken(req, res, 'profile');
+      const token = await requireToken(req, res, 'profile', null);
       if (!token) return;
       if (!token.sub) return sendJson(res, 403, { error: 'no_user', error_description: 'This token belongs to a machine client, not a user' });
       return sendJson(res, 200, { sub: token.sub, ...profiles.get(token.sub) });
     }
 
     case 'GET /api/notes': {
-      const token = await requireToken(req, res, 'notes:read');
+      const token = await requireToken(req, res, 'notes:read', null);
       if (!token) return;
       if (token.sub) return sendJson(res, 200, { owner: token.sub, notes: notes.get(token.sub) ?? [] });
       // A machine client (client_credentials) acts on its own behalf, not a user's:
@@ -49,7 +66,7 @@ export const server = serve('RS', PORTS.RS, async (req, res, url) => {
     }
 
     case 'POST /api/notes': {
-      const token = await requireToken(req, res, 'notes:write');
+      const token = await requireToken(req, res, 'notes:write', null);
       if (!token) return;
       if (!token.sub) return sendJson(res, 403, { error: 'no_user', error_description: 'Only users have notes' });
       const { text } = await readJsonOrForm(req);
@@ -65,6 +82,46 @@ export const server = serve('RS', PORTS.RS, async (req, res, url) => {
       return sendJson(res, 404, { error: 'not_found' });
   }
 });
+
+async function handleService(req, res, service, what) {
+  if (!service) return sendJson(res, 404, { error: 'not_found', error_description: 'No such service' });
+  const scope = { 'GET profile': 'profile', 'PATCH profile': 'profile', 'GET notes': 'notes:read', 'POST notes': 'notes:write' }[`${req.method} ${what}`];
+  if (!scope) return sendJson(res, 405, { error: 'method_not_allowed' });
+  const token = await requireToken(req, res, scope, service.resource);
+  if (!token) return;
+  if (!token.sub) return sendJson(res, 403, { error: 'no_user', error_description: 'Only users have profiles and notes' });
+
+  const key = `${service.id}:${token.sub}`;
+  if (!serviceProfiles.has(key)) {
+    // First visit to this service: a fresh profile, seeded from the account's name.
+    serviceProfiles.set(key, { display_name: token.name ?? token.sub, bio: '', joined: new Date().toISOString() });
+  }
+  const profile = serviceProfiles.get(key);
+  const view = () => ({ service: service.id, service_name: service.name, sub: token.sub, ...profile });
+
+  if (what === 'profile' && req.method === 'GET') return sendJson(res, 200, view());
+  if (what === 'profile') {
+    const body = await readJsonOrForm(req);
+    for (const [field, max] of [['display_name', 40], ['bio', 160]]) {
+      if (body[field] === undefined) continue;
+      const value = String(body[field]).trim();
+      if ((field === 'display_name' && !value) || value.length > max) {
+        return sendJson(res, 400, { error: 'invalid_request', error_description: `${field} must be ${field === 'bio' ? '0' : '1'}–${max} characters` });
+      }
+      profile[field] = value;
+    }
+    return sendJson(res, 200, view());
+  }
+
+  const list = serviceNotes.get(key) ?? [];
+  if (req.method === 'GET') return sendJson(res, 200, { service: service.id, owner: token.sub, notes: list });
+  const { text } = await readJsonOrForm(req);
+  if (typeof text !== 'string' || !text.trim() || text.length > 200) {
+    return sendJson(res, 400, { error: 'invalid_note', error_description: 'text must be 1-200 characters' });
+  }
+  serviceNotes.set(key, [...list, text.trim()]);
+  return sendJson(res, 201, { service: service.id, owner: token.sub, notes: serviceNotes.get(key) });
+}
 
 // ---------------------------------------------------------------------------
 // Token check (RFC 6750 Bearer + RFC 9449 DPoP). Returns the token info, or
@@ -84,7 +141,9 @@ const challenge = (scheme, error, description) => {
   return `${scheme} ${params.join(', ')}`;
 };
 
-async function requireToken(req, res, requiredScope) {
+// audience: the resource URI this endpoint belongs to, or null for the original
+// /api/* endpoints, which only accept tokens without an audience restriction.
+async function requireToken(req, res, requiredScope, audience) {
   const where = `${req.method} ${req.url}`;
   const match = /^(Bearer|DPoP)\s+(\S+)$/i.exec(req.headers.authorization ?? '');
   if (!match) {
@@ -102,6 +161,17 @@ async function requireToken(req, res, requiredScope) {
     log(`${where} -> 401 invalid token ${short(token)}`);
     sendJson(res, 401, { error: 'invalid_token', error_description: 'Token is invalid, expired or revoked' }, {
       'WWW-Authenticate': challenge(scheme, 'invalid_token', 'The access token is invalid or expired'),
+    });
+    return null;
+  }
+
+  // Audience (RFC 8707 / RFC 7662 "aud"): a token issued for Notes Berlin must not
+  // work at Notes Tokyo, even though the same server and the same AS are behind both.
+  if ((info.aud ?? null) !== audience) {
+    const description = `This token is for ${info.aud ?? 'no particular service'}, not ${audience ?? 'this API'}`;
+    log(`${where} -> 401 wrong audience (${info.aud ?? 'none'})`);
+    sendJson(res, 401, { error: 'invalid_token', error_description: description }, {
+      'WWW-Authenticate': challenge(scheme, 'invalid_token', description),
     });
     return null;
   }

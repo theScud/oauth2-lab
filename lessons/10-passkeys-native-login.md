@@ -167,3 +167,5 @@ The browser or OS writes the real origin into `clientDataJSON`, and the authenti
 uses a passkey only for its own RP ID. The phishing domain gets no passkey offered, and
 a signature for the wrong origin fails the AS's origin check.
 </details>
+
+Next: [11 · Accounts and single sign-on](11-accounts-and-sso.md)

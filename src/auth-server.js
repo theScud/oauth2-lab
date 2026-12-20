@@ -19,6 +19,13 @@
 //    POST /authorize-challenge                    draft-ietf-oauth-first-party-apps: login with no browser
 //    GET  /.well-known/apple-app-site-association lets the iOS app use this domain for passkeys
 //    GET  /.well-known/assetlinks.json            the same, for the Android app
+//
+//  Native accounts and single sign-on (lesson 11):
+//    POST /register                               sign up; verify the email/phone with a code
+//    POST /authorize-challenge                    also: password, email code, SMS code, authenticator (TOTP)
+//    GET  /services                               the services one login gives access to
+//    GET|POST /account/...                        contacts and authenticator setup (needs an "account" token)
+//    GET  /dev/outbox?ref=...                     lab stand-in for email and SMS delivery
 // ============================================================================
 import {
   serve, readForm, sendJson, sendHtml, redirect, randomToken, sha256base64url,
@@ -26,11 +33,19 @@ import {
 } from './shared/http.js';
 import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
 import { verifyRegistration, verifyAssertion, WebAuthnError } from './shared/webauthn.js';
-import { AS_URL, CLIENT_URL, PORTS, DEBUG_PAGE_ENABLED, APPLE_APP_IDS, ANDROID_APPS } from './shared/config.js';
+import {
+  AS_URL, CLIENT_URL, PORTS, DEBUG_PAGE_ENABLED, APPLE_APP_IDS, ANDROID_APPS, SERVICES, ACCOUNT_RESOURCE, OUTBOX_ENABLED,
+} from './shared/config.js';
+import {
+  users, findUser, createUser, identifierType, normalizeIdentifier, hashPassword, checkPassword, accountView, mask,
+  newOtp, otpMatches, OTP_TTL, MAX_ATTEMPTS, deliver, outboxFor,
+} from './accounts.js';
+import { newTotpSecret, verifyTotp, otpauthUri } from './shared/totp.js';
 
 const log = logger('AS');
 const now = () => Math.floor(Date.now() / 1000);
 
+const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'; // RFC 8693
 const ACCESS_TOKEN_TTL = Number(process.env.ACCESS_TOKEN_TTL ?? 120); // seconds — short on purpose
 const CODE_TTL = 60; // authorization codes should live seconds, not minutes
 
@@ -64,6 +79,17 @@ const clients = new Map(
       firstParty: true,
     },
     {
+      // The SwiftUI and Compose apps in auth-sample/ (lesson 11): native sign-in and
+      // sign-up, one login for several services, refresh tokens kept in the Keychain.
+      id: 'lab-auth-app',
+      name: 'OAuth Lab Account App',
+      secret: null,
+      redirectUris: [],
+      allowedScopes: ['profile', 'notes:read', 'notes:write', 'account'],
+      grants: ['authorization_code', 'refresh_token', TOKEN_EXCHANGE],
+      firstParty: true,
+    },
+    {
       id: 'report-bot',
       name: 'Nightly Report Bot',
       secret: 'report-bot-secret',
@@ -83,17 +109,25 @@ const clients = new Map(
   ].map((c) => [c.id, c]),
 );
 
-// The AS owns user *credentials*. (Profile data lives on the resource server.)
-const users = new Map([
-  ['alice', { password: 'wonderland' }],
-  ['bob', { password: 'builder' }],
-]);
+// The AS owns user *credentials*: see src/accounts.js. (Profile data lives on the resource server.)
 
 const SCOPE_DESCRIPTIONS = {
   profile: 'See your name and email address',
   'notes:read': 'Read your notes',
   'notes:write': 'Create notes on your behalf',
+  account: 'Manage your sign-in methods',
 };
+
+// ---------------------------------------------------------------------------
+// Resources (RFC 8707): what an access token is FOR. Each service is one, and
+// so is our own account API. A token carries aud = one resource, and only the
+// scopes that make sense there: a token for Notes Tokyo can't change your
+// password, and Notes Berlin rejects it outright.
+// ---------------------------------------------------------------------------
+const isKnownResource = (r) => r === ACCOUNT_RESOURCE || SERVICES.some((s) => s.resource === r);
+const RESOURCE_SCOPES = ['profile', 'notes:read', 'notes:write'];
+const scopesFor = (resource, scopes) =>
+  !resource ? scopes : scopes.filter((s) => (resource === ACCOUNT_RESOURCE ? s === 'account' : RESOURCE_SCOPES.includes(s)));
 
 // ---------------------------------------------------------------------------
 // In-memory stores. Restarting the server wipes them (that's fine for a lab).
@@ -111,6 +145,7 @@ const authSessions = new Map(); // auth_session -> { clientId, scopes, codeChall
 // Router
 // ---------------------------------------------------------------------------
 export const server = serve('AS', PORTS.AS, async (req, res, url) => {
+  if (url.pathname === '/account' || url.pathname.startsWith('/account/')) return accountApi(req, res, url.pathname);
   switch (`${req.method} ${url.pathname}`) {
     case 'GET /': return home(res);
     case 'GET /.well-known/oauth-authorization-server': return metadata(res);
@@ -124,6 +159,10 @@ export const server = serve('AS', PORTS.AS, async (req, res, url) => {
     case 'POST /passkey/register/options': return passkeyRegisterOptions(res, await readForm(req));
     case 'POST /passkey/register': return passkeyRegister(res, await readForm(req));
     case 'POST /authorize-challenge': return authorizeChallenge(res, await readForm(req));
+    case 'POST /register': return register(res, await readForm(req));
+    case 'GET /services': return sendJson(res, 200, { services: SERVICES, account_resource: ACCOUNT_RESOURCE });
+    case 'GET /dev/outbox':
+      return OUTBOX_ENABLED ? sendJson(res, 200, { messages: outboxFor(url.searchParams.get('ref')) }) : sendJson(res, 404, { error: 'not_found' });
     case 'GET /debug': return DEBUG_PAGE_ENABLED ? debug(res) : sendJson(res, 404, { error: 'not_found' });
     default: return sendJson(res, 404, { error: 'not_found' });
   }
@@ -200,8 +239,8 @@ async function authorizePost(res, p) {
     });
   }
 
-  const user = users.get(p.username);
-  if (!user || !safeEqual(user.password, p.password ?? '')) {
+  const user = findUser(p.username ?? '');
+  if (!user || !checkPassword(user.password, p.password)) {
     log(`failed login for "${p.username}"`);
     return renderConsent(res, p, v.client, v.scopes, 'Invalid username or password');
   }
@@ -211,13 +250,13 @@ async function authorizePost(res, p) {
   const code = randomToken();
   authCodes.set(code, {
     clientId: v.client.id,
-    userId: p.username,
+    userId: user.id,
     redirectUri: p.redirect_uri,
     scopes: v.scopes,
     codeChallenge: p.code_challenge,
     expiresAt: now() + CODE_TTL,
   });
-  log(`issued authorization code ${short(code)} for ${p.username} -> ${v.client.id} [${v.scopes.join(' ')}]`);
+  log(`issued authorization code ${short(code)} for ${user.id} -> ${v.client.id} [${v.scopes.join(' ')}]`);
 
   // state is echoed back untouched so the client can match this response
   // to the request it made (CSRF protection on the client side).
@@ -254,6 +293,7 @@ const grantHandlers = {
   authorization_code: grantAuthorizationCode,
   refresh_token: grantRefreshToken,
   client_credentials: grantClientCredentials,
+  [TOKEN_EXCHANGE]: grantTokenExchange,
 };
 
 async function token(req, res, p) {
@@ -303,10 +343,14 @@ function grantAuthorizationCode(res, client, p, dpop) {
   }
 
   log(`code ${short(p.code)} redeemed by ${client.id} (PKCE ok)`);
+  const scopes = scopesFor(entry.resource, entry.scopes);
+  if (!scopes.length) return oauthError(res, 400, 'invalid_scope', `None of the granted scopes apply to ${entry.resource}`);
   return issueTokens(res, {
     clientId: client.id,
     userId: entry.userId,
-    scopes: entry.scopes,
+    scopes,
+    refreshScopes: entry.scopes,
+    aud: entry.resource,
     grantId: randomToken(8),
     withRefreshToken: client.grants.includes('refresh_token'),
     jkt: dpop?.jkt,
@@ -331,6 +375,13 @@ function grantRefreshToken(res, client, p, dpop) {
     return oauthError(res, 400, 'invalid_grant', 'Refresh token is DPoP-bound: send a DPoP proof signed by the same key');
   }
 
+  // RFC 8707: the client may ask for a token for a different resource (service),
+  // within what the user granted. That's how one login reaches every service.
+  if (p.resource && !isKnownResource(p.resource)) return oauthError(res, 400, 'invalid_target', `Unknown resource "${p.resource}"`);
+  const aud = p.resource ?? entry.aud;
+  const scopes = scopesFor(aud, requested);
+  if (!scopes.length) return oauthError(res, 400, 'invalid_scope', `None of the requested scopes apply to ${aud}`);
+
   // Rotation: every refresh token is single-use. A stolen-and-replayed one
   // will fail (and see lesson 06's exercise on reuse detection).
   refreshTokens.delete(p.refresh_token);
@@ -339,8 +390,10 @@ function grantRefreshToken(res, client, p, dpop) {
   return issueTokens(res, {
     clientId: client.id,
     userId: entry.userId,
-    scopes: requested,
+    scopes,
     refreshScopes: entry.scopes, // the new refresh token keeps the ORIGINAL grant's scope
+    aud,
+    refreshAud: entry.aud, // …and the original default resource
     grantId: entry.grantId,
     withRefreshToken: true,
     jkt: entry.jkt ?? dpop?.jkt,
@@ -357,14 +410,56 @@ function grantClientCredentials(res, client, p, dpop) {
   return issueTokens(res, { clientId: client.id, userId: null, scopes: requested, grantId: randomToken(8), withRefreshToken: false, jkt: dpop?.jkt });
 }
 
-function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, grantId, withRefreshToken, jkt }) {
+// --- grant_type=urn:ietf:params:oauth:grant-type:token-exchange (RFC 8693) ---
+// "I hold a token for Notes Berlin; give me one for Notes Tokyo, for the same
+// user." The single sign-on hop: no login, no new consent, as long as the target
+// is within what the user granted to this app.
+function grantTokenExchange(res, client, p) {
+  const types = {
+    'urn:ietf:params:oauth:token-type:access_token': accessTokens,
+    'urn:ietf:params:oauth:token-type:refresh_token': refreshTokens,
+  };
+  const store = types[p.subject_token_type];
+  if (!store) return oauthError(res, 400, 'invalid_request', 'subject_token_type must be an access_token or refresh_token type URI');
+  const subject = store.get(p.subject_token);
+  if (!subject || subject.expiresAt < now() || subject.clientId !== client.id || !subject.userId) {
+    return oauthError(res, 400, 'invalid_grant', 'subject_token is invalid, expired, or not this client\'s user token');
+  }
+  const target = p.resource ?? p.audience;
+  if (!target || !isKnownResource(target)) return oauthError(res, 400, 'invalid_target', `resource must be one of the lab's resources (got "${target ?? ''}")`);
+
+  // The exchanged token may carry any scope of the original GRANT that fits the
+  // target, not just the subject token's own (a Berlin token has no "account" scope).
+  const grantScopes = subject.grantScopes ?? subject.scopes;
+  const requested = p.scope ? parseScope(p.scope) : grantScopes;
+  const widened = requested.filter((s) => !grantScopes.includes(s));
+  if (widened.length) return oauthError(res, 400, 'invalid_scope', `Not part of the user's grant: ${widened.join(' ')}`);
+  const scopes = scopesFor(target, requested);
+  if (!scopes.length) return oauthError(res, 400, 'invalid_scope', `None of the requested scopes apply to ${target}`);
+
+  log(`token exchange for ${subject.userId}: ${subject.aud ?? '(no aud)'} -> ${target}`);
+  return issueTokens(res, {
+    clientId: client.id,
+    userId: subject.userId,
+    scopes,
+    refreshScopes: grantScopes,
+    grantId: subject.grantId, // same grant: revoking the login revokes this token too
+    withRefreshToken: false, // the app keeps using its one refresh token: the SSO session
+    aud: target,
+    extra: { issued_token_type: 'urn:ietf:params:oauth:token-type:access_token' },
+  });
+}
+
+function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, grantId, withRefreshToken, jkt, aud, refreshAud = aud, extra = {} }) {
   // Opaque tokens: random strings that mean nothing on their own. The resource
   // server must ask us (introspection) what they mean. Lesson 05 compares with JWTs.
   const accessToken = randomToken();
   // jkt = thumbprint of the client's DPoP key. Set = sender-constrained token, unset = plain bearer token.
-  accessTokens.set(accessToken, { clientId, userId, scopes, expiresAt: now() + ACCESS_TOKEN_TTL, grantId, jkt });
+  // aud = the one resource this token is for (RFC 8707). grantScopes = everything the user granted.
+  accessTokens.set(accessToken, { clientId, userId, scopes, grantScopes: refreshScopes, expiresAt: now() + ACCESS_TOKEN_TTL, grantId, jkt, aud });
 
   const body = {
+    ...extra,
     access_token: accessToken,
     token_type: jkt ? 'DPoP' : 'Bearer',
     expires_in: ACCESS_TOKEN_TTL,
@@ -372,10 +467,10 @@ function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, gr
   };
   if (withRefreshToken) {
     const refreshToken = randomToken();
-    refreshTokens.set(refreshToken, { clientId, userId, scopes: refreshScopes, grantId, jkt });
+    refreshTokens.set(refreshToken, { clientId, userId, scopes: refreshScopes, grantId, jkt, aud: refreshAud });
     body.refresh_token = refreshToken;
   }
-  log(`issued ${body.token_type} access token ${short(accessToken)} to ${clientId} for ${userId ?? '(no user)'} [${body.scope}]${jkt ? ` bound to jkt=${short(jkt)}` : ''}`);
+  log(`issued ${body.token_type} access token ${short(accessToken)} to ${clientId} for ${userId ?? '(no user)'} [${body.scope}]${aud ? ` aud=${aud}` : ''}${jkt ? ` bound to jkt=${short(jkt)}` : ''}`);
   sendJson(res, 200, body, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
 }
 
@@ -398,6 +493,8 @@ function introspect(req, res, p) {
     scope: t.scopes.join(' '),
     client_id: t.clientId,
     ...(t.userId && { sub: t.userId }), // "subject" = the user. Absent for machine tokens.
+    ...(t.userId && users.get(t.userId) && { name: users.get(t.userId).name }),
+    ...(t.aud && { aud: t.aud }), // the resource this token is for: the RS must check it's itself
     exp: t.expiresAt,
     token_type: t.jkt ? 'DPoP' : 'Bearer',
     ...(t.jkt && { cnf: { jkt: t.jkt } }), // "confirmation": the key the caller must prove it holds
@@ -480,20 +577,20 @@ function assetLinks(res) {
 // they are first. Here with the lab password; a real app does this right after
 // a normal sign-in, or at sign-up.
 function passkeyRegisterOptions(res, p) {
-  const user = users.get(p.username);
-  if (!user || !safeEqual(user.password, p.password ?? '')) {
+  const user = findUser(p.username ?? '');
+  if (!user || !checkPassword(user.password, p.password)) {
     return sendJson(res, 401, { error: 'access_denied', error_description: 'Invalid username or password' });
   }
   const session = randomToken(16);
   const challenge = randomToken();
-  pendingRegistrations.set(session, { userId: p.username, challenge, expiresAt: now() + CHALLENGE_TTL });
-  log(`passkey registration started for ${p.username}, challenge ${short(challenge)}`);
+  pendingRegistrations.set(session, { userId: user.id, challenge, expiresAt: now() + CHALLENGE_TTL });
+  log(`passkey registration started for ${user.id}, challenge ${short(challenge)}`);
   // The same fields a browser would pass to navigator.credentials.create().
   sendJson(res, 200, {
     registration_session: session,
     challenge,
     rp: { id: RP.id, name: RP.name },
-    user: { id: userHandle(p.username), name: p.username },
+    user: { id: userHandle(user.id), name: user.id },
     pub_key_cred_params: [{ type: 'public-key', alg: -7 }], // ES256
     user_verification: 'required',
     attestation: 'none',
@@ -533,61 +630,214 @@ function passkeyRegister(res, p) {
 }
 
 // --- The Authorization Challenge Endpoint (draft-ietf-oauth-first-party-apps §5) ---
+// One auth_session = one sign-in attempt, possibly over several rounds:
+//
+//   start (client_id, scope, PKCE, [identifier], [resource])
+//     → insufficient_authorization: auth_session, methods, passkey challenge
+//   password | email_otp | sms_otp (first: ask for a code, then send it) | passkey
+//     → [account has an authenticator] insufficient_authorization: methods ["totp"]
+//   totp
+//     → 200 { authorization_code }
+const SESSION_TTL = 600;
+const MAX_CODES_SENT = 3;
+const DUMMY_HASH = hashPassword('not-a-real-password'); // see checkPasswordOrPretend()
+
 function challengeError(res, status, error, description, extra = {}) {
   log(`-> ${status} ${error}: ${description}`);
   sendJson(res, status, { error, error_description: description, ...extra }, { 'Cache-Control': 'no-store' });
 }
 
+// "insufficient_authorization" = not an error really: "I need more from the user".
+// The draft leaves the HOW to the AS; the extra fields say what we want next.
+const needMore = (res, id, description, extra = {}) =>
+  challengeError(res, 400, 'insufficient_authorization', description, { auth_session: id, ...extra });
+
 function authorizeChallenge(res, p) {
-  log(`POST /authorize-challenge ${p.auth_session ? `auth_session=${short(p.auth_session)}` : `client_id=${p.client_id}`}`);
-  return p.auth_session ? finishChallenge(res, p) : startChallenge(res, p);
+  log(`POST /authorize-challenge ${p.auth_session ? `auth_session=${short(p.auth_session)} method=${p.method ?? (p.credential_id ? 'passkey' : '?')}` : `client_id=${p.client_id}`}`);
+  return p.auth_session ? continueChallenge(res, p) : startChallenge(res, p);
 }
 
-// Round 1: the app says what it wants. Same checks as /authorize, minus redirect_uri.
-function startChallenge(res, p) {
+// Checks shared by /authorize-challenge and /register: the same as /authorize,
+// minus redirect_uri. Returns a new session, or sends an error and returns null.
+function openSession(res, p) {
   const client = clients.get(p.client_id);
-  if (!client) return challengeError(res, 401, 'invalid_client', `Unknown client_id "${p.client_id ?? ''}"`);
+  if (!client) return challengeError(res, 401, 'invalid_client', `Unknown client_id "${p.client_id ?? ''}"`), null;
   if (!client.firstParty) {
     // The draft's escape hatch: "go use the browser". Third-party apps always get this.
-    return challengeError(res, 400, 'redirect_to_web', `${client.id} is not a first-party app; use ${AS_URL}/authorize`);
+    return challengeError(res, 400, 'redirect_to_web', `${client.id} is not a first-party app; use ${AS_URL}/authorize`), null;
   }
   const scopes = parseScope(p.scope);
   const notAllowed = scopes.filter((s) => !client.allowedScopes.includes(s));
-  if (scopes.length === 0 || notAllowed.length) return challengeError(res, 400, 'invalid_scope', `Not allowed for this client: ${notAllowed.join(' ') || '(no scope)'}`);
-  // PKCE still matters: it ties the code we hand out here to the app that asked.
-  if (!p.code_challenge || p.code_challenge_method !== 'S256') {
-    return challengeError(res, 400, 'invalid_request', 'code_challenge with code_challenge_method=S256 is required');
+  if (scopes.length === 0 || notAllowed.length) {
+    return challengeError(res, 400, 'invalid_scope', `Not allowed for this client: ${notAllowed.join(' ') || '(no scope)'}`), null;
   }
-
-  const authSession = randomToken(16);
-  const challenge = randomToken();
-  authSessions.set(authSession, {
+  // PKCE still matters: it ties the code we hand out to the app that asked.
+  if (!p.code_challenge || p.code_challenge_method !== 'S256') {
+    return challengeError(res, 400, 'invalid_request', 'code_challenge with code_challenge_method=S256 is required'), null;
+  }
+  // RFC 8707: which service the first access token is for.
+  if (p.resource && !isKnownResource(p.resource)) return challengeError(res, 400, 'invalid_target', `Unknown resource "${p.resource}"`), null;
+  return {
     clientId: client.id,
     scopes,
     codeChallenge: p.code_challenge,
-    challenge,
-    expiresAt: now() + CHALLENGE_TTL,
-  });
-  log(`auth_session ${short(authSession)} opened for ${client.id}, asking for a passkey`);
-  // "insufficient_authorization" = not an error really: "I need more from the user".
-  // The draft leaves the HOW to the AS; ours asks for a passkey assertion.
-  challengeError(res, 400, 'insufficient_authorization', 'Sign the challenge with a passkey', {
-    auth_session: authSession,
-    passkey: { challenge, rp_id: RP.id, user_verification: 'required', timeout: CHALLENGE_TTL * 1000 },
-  });
+    resource: p.resource,
+    challenge: randomToken(), // for a passkey
+    expiresAt: now() + SESSION_TTL,
+    attempts: 0,
+    codesSent: 0,
+    stage: 'first',
+  };
 }
 
-// Round 2: the app comes back with the signed challenge.
-function finishChallenge(res, p) {
-  const session = authSessions.get(p.auth_session);
-  authSessions.delete(p.auth_session); // one attempt per challenge: a replayed assertion finds nothing
+// Round 1: the app says what it wants and, optionally, who the user is.
+function startChallenge(res, p) {
+  const session = openSession(res, p);
+  if (!session) return;
+  const id = randomToken(16);
+  const extra = { passkey: { challenge: session.challenge, rp_id: RP.id, user_verification: 'required', timeout: CHALLENGE_TTL * 1000 } };
+  if (p.identifier !== undefined) {
+    session.identifierType = identifierType(p.identifier);
+    if (!session.identifierType) {
+      return challengeError(res, 400, 'invalid_request', 'identifier must be an email address, a phone number in +E.164 form (e.g. +4915112345678), or a username');
+    }
+    session.identifier = normalizeIdentifier(p.identifier);
+    session.userId = findUser(p.identifier)?.id ?? null;
+    extra.methods = firstFactorMethods(session);
+  }
+  authSessions.set(id, session);
+  log(`auth_session ${short(id)} opened for ${session.clientId}${session.identifier ? ` (${session.identifier})` : ''}`);
+  needMore(res, id, session.identifier ? 'Choose how to sign in' : 'Sign the challenge with a passkey', extra);
+}
+
+// Which first factors to offer. For an UNKNOWN account we answer as if it
+// existed (based on the identifier's type), so this endpoint can't be used to
+// test who has an account here ("account enumeration").
+// Trade-off: for a known account we offer only what it has (e.g. no SMS code
+// without a verified phone), which is friendlier and leaks a little.
+function firstFactorMethods(session) {
+  const user = users.get(session.userId);
+  if (!user) return { email: ['password', 'email_otp'], phone: ['password', 'sms_otp'], username: ['password'] }[session.identifierType];
+  return ['password', user.emailVerified && 'email_otp', user.phoneVerified && 'sms_otp'].filter(Boolean);
+}
+
+// Later rounds.
+function continueChallenge(res, p) {
+  const id = p.auth_session;
+  const session = authSessions.get(id);
   if (!session || session.expiresAt < now()) {
+    authSessions.delete(id);
     return challengeError(res, 400, 'invalid_session', 'Unknown, used or expired auth_session; start again');
   }
   if (p.client_id && p.client_id !== session.clientId) {
     return challengeError(res, 400, 'invalid_session', 'auth_session belongs to another client');
   }
+  if (p.credential_id) {
+    authSessions.delete(id); // one attempt per passkey challenge: a replayed assertion finds nothing
+    return finishPasskey(res, id, session, p);
+  }
+  return session.registration ? continueRegistration(res, id, session, p) : continueLogin(res, id, session, p);
+}
 
+function continueLogin(res, id, session, p) {
+  const method = p.method;
+  if (session.stage === 'totp' && method !== 'totp') {
+    return challengeError(res, 400, 'invalid_request', 'Next step: the code from your authenticator app (method=totp)', { auth_session: id, methods: ['totp'] });
+  }
+  if (session.stage === 'first') {
+    const offered = session.identifier ? firstFactorMethods(session) : [];
+    if (!offered.includes(method)) {
+      return challengeError(res, 400, 'invalid_request', session.identifier
+        ? `method must be one of: ${offered.join(', ')}`
+        : 'Start again with an identifier (email, phone or username) to use a password or a code', { auth_session: id });
+    }
+  }
+  const user = users.get(session.userId) ?? null;
+
+  // Codes: the first call (no code) sends one, the second checks it.
+  if ((method === 'email_otp' || method === 'sms_otp') && !p.code) return sendLoginCode(res, id, session, user, method);
+
+  if (!checkFactor(session, user, method, p)) return wrongAnswer(res, id, session);
+
+  // Second factor: an account with an authenticator app needs its code too.
+  if (session.stage === 'first' && user.totp?.enabled) {
+    session.stage = 'totp';
+    session.attempts = 0;
+    log(`auth_session ${short(id)}: ${method} ok for ${user.id}, authenticator code required`);
+    return needMore(res, id, 'Enter the 6-digit code from your authenticator app', { methods: ['totp'] });
+  }
+  completeSession(res, id, session, user.id, method);
+}
+
+function checkFactor(session, user, method, p) {
+  switch (method) {
+    case 'password':
+      return checkPasswordOrPretend(user, p.password);
+    case 'email_otp':
+    case 'sms_otp': {
+      const otp = session.otp;
+      return Boolean(user) && otp?.method === method && otp.expiresAt >= now() && otpMatches(otp.code, p.code);
+    }
+    case 'totp': {
+      const step = verifyTotp(user.totp.secret, p.code, { lastStep: user.totp.lastStep });
+      if (step === null) return false;
+      user.totp.lastStep = step; // this code can't be used again
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Do the same (slow) scrypt work whether or not the account exists, so the
+// response time doesn't reveal which accounts are real.
+function checkPasswordOrPretend(user, password) {
+  if (user?.password) return checkPassword(user.password, password);
+  checkPassword(DUMMY_HASH, password ?? '');
+  return false;
+}
+
+function sendLoginCode(res, id, session, user, method) {
+  if (++session.codesSent > MAX_CODES_SENT) {
+    return challengeError(res, 400, 'invalid_request', 'Too many codes sent: start again later', { auth_session: id });
+  }
+  const channel = method === 'email_otp' ? 'email' : 'sms';
+  const to = channel === 'email' ? user?.emailVerified && user.email : user?.phoneVerified && user.phone;
+  const code = newOtp();
+  // No account (or no verified address): nothing is sent, but the response looks
+  // exactly the same, and no code will ever be accepted.
+  session.otp = { method, code: to ? code : null, expiresAt: now() + OTP_TTL };
+  deliver({
+    ref: id,
+    channel,
+    to: to || null,
+    text: to
+      ? `Your OAuth Lab sign-in code is ${code}. It expires in 5 minutes. Never share it.`
+      : `(not sent: no account with a verified ${channel === 'email' ? 'email address' : 'phone number'} for "${session.identifier}")`,
+  });
+  const shownTo = to || (session.identifierType === (channel === 'email' ? 'email' : 'phone') ? session.identifier : '');
+  return needMore(res, id, `Enter the code we sent${shownTo ? ` to ${mask(shownTo)}` : ''}`, {
+    method,
+    sent_to: mask(shownTo),
+    code_length: 6,
+    expires_in: OTP_TTL,
+  });
+}
+
+function wrongAnswer(res, id, session) {
+  session.attempts += 1;
+  if (session.attempts >= MAX_ATTEMPTS) {
+    authSessions.delete(id);
+    return challengeError(res, 400, 'invalid_session', 'Too many wrong attempts: start again');
+  }
+  // One message for every failure: it doesn't say whether the account exists.
+  challengeError(res, 400, 'access_denied', 'Wrong password or code', {
+    auth_session: id,
+    attempts_left: MAX_ATTEMPTS - session.attempts,
+  });
+}
+
+function finishPasskey(res, id, session, p) {
   const stored = passkeys.get(p.credential_id);
   if (!stored) {
     return challengeError(res, 400, 'access_denied',
@@ -612,20 +862,192 @@ function finishChallenge(res, p) {
   if (p.user_handle && p.user_handle !== userHandle(stored.userId)) {
     return challengeError(res, 400, 'access_denied', 'user_handle does not match the passkey');
   }
+  // A passkey is already two factors (the device + Face ID), so no authenticator code.
+  completeSession(res, id, session, stored.userId, `passkey ${short(p.credential_id)}`);
+}
 
-  // Same kind of code /authorize issues, just delivered in a response body
-  // instead of a redirect. The token request that follows is unchanged.
+// Same kind of code /authorize issues, delivered in a response body instead of a
+// redirect. The token request that follows is the ordinary one.
+function completeSession(res, id, session, userId, how) {
+  authSessions.delete(id);
   const code = randomToken();
   authCodes.set(code, {
     clientId: session.clientId,
-    userId: stored.userId,
+    userId,
     redirectUri: undefined,
     scopes: session.scopes,
     codeChallenge: session.codeChallenge,
+    resource: session.resource,
     expiresAt: now() + CODE_TTL,
   });
-  log(`passkey ${short(p.credential_id)} verified: ${stored.userId}; issued code ${short(code)} -> ${session.clientId}`);
+  log(`${how} verified: ${userId}; issued code ${short(code)} -> ${session.clientId}`);
   sendJson(res, 200, { authorization_code: code }, { 'Cache-Control': 'no-store' });
+}
+
+// --- POST /register: native sign-up, proving the email or phone is yours ---
+// Same auth_session mechanics: start → code sent → verify → authorization_code.
+// The account only exists once the code is verified, so nobody can sign up with
+// an address they don't control.
+function register(res, p) {
+  log(`POST /register identifier=${p.identifier ?? ''}`);
+  const session = openSession(res, p);
+  if (!session) return;
+  const type = identifierType(p.identifier);
+  if (type !== 'email' && type !== 'phone') {
+    return challengeError(res, 400, 'invalid_request', 'identifier must be an email address or a phone number in +E.164 form (e.g. +4915112345678)');
+  }
+  const name = (p.name ?? '').trim();
+  if (!name || name.length > 60) return challengeError(res, 400, 'invalid_request', 'name must be 1–60 characters');
+  if (p.password && p.password.length < 8) {
+    return challengeError(res, 400, 'invalid_request', 'password must be at least 8 characters, or leave it out for a passwordless account');
+  }
+  const identifier = normalizeIdentifier(p.identifier);
+  session.registration = {
+    type,
+    identifier,
+    name,
+    passwordHash: p.password ? hashPassword(p.password) : null, // hashed right away: never kept in clear
+    existing: Boolean(findUser(identifier)),
+  };
+  const id = randomToken(16);
+  authSessions.set(id, session);
+  sendVerificationCode(res, id, session);
+}
+
+function sendVerificationCode(res, id, session) {
+  if (++session.codesSent > MAX_CODES_SENT) {
+    return challengeError(res, 400, 'invalid_request', 'Too many codes sent: start again later', { auth_session: id });
+  }
+  const r = session.registration;
+  const channel = r.type === 'email' ? 'email' : 'sms';
+  const code = newOtp();
+  // Already registered? Tell the OWNER of the address, and give the requester a
+  // response identical to a new sign-up: no code will work. No enumeration.
+  session.otp = { method: 'verify', code: r.existing ? null : code, expiresAt: now() + OTP_TTL };
+  deliver({
+    ref: id,
+    channel,
+    to: r.identifier,
+    text: r.existing
+      ? 'Someone tried to create an OAuth Lab account with this address. You already have one: sign in instead. If this wasn\'t you, ignore this message.'
+      : `Your OAuth Lab verification code is ${code}. It expires in 5 minutes.`,
+  });
+  needMore(res, id, `Enter the code we sent to ${mask(r.identifier)}`, {
+    method: 'verify',
+    channel,
+    sent_to: mask(r.identifier),
+    code_length: 6,
+    expires_in: OTP_TTL,
+  });
+}
+
+function continueRegistration(res, id, session, p) {
+  if (p.method === 'resend') return sendVerificationCode(res, id, session);
+  if (p.method !== 'verify') return challengeError(res, 400, 'invalid_request', 'method must be "verify" or "resend"', { auth_session: id });
+  const otp = session.otp;
+  if (!(otp?.expiresAt >= now() && otpMatches(otp.code, p.code))) return wrongAnswer(res, id, session);
+  const r = session.registration;
+  const user = createUser({ name: r.name, passwordHash: r.passwordHash, [r.type]: r.identifier });
+  completeSession(res, id, session, user.id, `sign-up with verified ${r.type}`);
+}
+
+// ============================================================================
+//  6. ACCOUNT API  (lesson 11) — the AS's own resource, at ACCOUNT_RESOURCE
+//
+//  Needs an access token issued FOR this resource (aud = ${AS_URL}/account)
+//  with scope "account". A token for a notes service is refused here.
+// ============================================================================
+const pendingContacts = new Map(); // verification_id -> { userId, type, value, code, expiresAt, attempts }
+
+function accountUser(req, res) {
+  const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
+  const token = match && accessTokens.get(match[1]);
+  const deny = (status, error, description) => {
+    log(`${req.method} ${req.url} -> ${status} ${error}`);
+    sendJson(res, status, { error, error_description: description }, {
+      'WWW-Authenticate': `Bearer realm="account", error="${error}", error_description="${description}"`,
+    });
+    return null;
+  };
+  if (!token || token.expiresAt < now() || !token.userId) return deny(401, 'invalid_token', 'The access token is invalid or expired');
+  if (token.aud !== ACCOUNT_RESOURCE) return deny(401, 'invalid_token', `This token is for ${token.aud ?? 'no particular resource'}, not ${ACCOUNT_RESOURCE}`);
+  if (!token.scopes.includes('account')) return deny(403, 'insufficient_scope', 'This endpoint requires scope account');
+  return users.get(token.userId);
+}
+
+async function accountApi(req, res, path) {
+  const user = accountUser(req, res);
+  if (!user) return;
+  const p = req.method === 'POST' ? await readForm(req) : {};
+  log(`${req.method} ${path} for ${user.id}`);
+  const bad = (error, description, extra = {}) => sendJson(res, 400, { error, error_description: description, ...extra });
+
+  switch (`${req.method} ${path}`) {
+    case 'GET /account':
+      return sendJson(res, 200, accountView(user));
+
+    // Add or change an email address / phone number. It only counts once verified.
+    case 'POST /account/contact': {
+      const type = identifierType(p.value);
+      if (type !== 'email' && type !== 'phone') return bad('invalid_request', 'value must be an email address or a +E.164 phone number');
+      const value = normalizeIdentifier(p.value);
+      const owner = findUser(value);
+      const taken = Boolean(owner && owner.id !== user.id);
+      const id = randomToken(16);
+      const code = newOtp();
+      pendingContacts.set(id, { userId: user.id, type, value, code: taken ? null : code, expiresAt: now() + OTP_TTL, attempts: 0 });
+      deliver({
+        ref: id,
+        channel: type === 'email' ? 'email' : 'sms',
+        to: value,
+        text: taken ? 'Someone tried to add this address to another OAuth Lab account. Nothing changed.' : `Your OAuth Lab verification code is ${code}.`,
+      });
+      return sendJson(res, 200, { verification_id: id, channel: type === 'email' ? 'email' : 'sms', sent_to: mask(value), expires_in: OTP_TTL });
+    }
+
+    case 'POST /account/contact/verify': {
+      const v = pendingContacts.get(p.verification_id);
+      if (!v || v.userId !== user.id || v.expiresAt < now()) return bad('invalid_request', 'Unknown or expired verification_id');
+      if (!otpMatches(v.code, p.code)) {
+        if (++v.attempts >= MAX_ATTEMPTS) pendingContacts.delete(p.verification_id);
+        return bad('access_denied', 'Wrong code', { attempts_left: Math.max(MAX_ATTEMPTS - v.attempts, 0) });
+      }
+      pendingContacts.delete(p.verification_id);
+      if (v.type === 'email') Object.assign(user, { email: v.value, emailVerified: true });
+      else Object.assign(user, { phone: v.value, phoneVerified: true });
+      log(`${user.id} verified ${v.type} ${mask(v.value)}`);
+      return sendJson(res, 200, accountView(user));
+    }
+
+    // Authenticator app: setup → the app scans the secret → confirm with a code.
+    // Until confirmed it isn't enabled, so a botched scan can't lock the user out.
+    case 'POST /account/totp/setup': {
+      if (user.totp?.enabled) return sendJson(res, 409, { error: 'already_enabled', error_description: 'Turn the authenticator off first' });
+      const secret = newTotpSecret();
+      user.totp = { secret, enabled: false, lastStep: 0 };
+      return sendJson(res, 200, {
+        secret,
+        otpauth_uri: otpauthUri({ secret, account: user.email ?? user.phone ?? user.id, issuer: 'OAuth Lab' }),
+      }, { 'Cache-Control': 'no-store' });
+    }
+
+    case 'POST /account/totp/confirm':
+    case 'POST /account/totp/disable': {
+      const confirming = path.endsWith('confirm');
+      if (!user.totp || user.totp.enabled !== !confirming) {
+        return bad('invalid_request', confirming ? 'Start with /account/totp/setup' : 'The authenticator is not on');
+      }
+      const step = verifyTotp(user.totp.secret, p.code, { lastStep: user.totp.lastStep });
+      if (step === null) return bad('access_denied', 'Wrong code. Check that the device clock is correct.');
+      if (confirming) Object.assign(user.totp, { enabled: true, lastStep: step });
+      else user.totp = null;
+      log(`${user.id} ${confirming ? 'enabled' : 'disabled'} the authenticator`);
+      return sendJson(res, 200, accountView(user));
+    }
+
+    default:
+      return sendJson(res, 404, { error: 'not_found' });
+  }
 }
 
 // ============================================================================
@@ -704,6 +1126,8 @@ function metadata(res) {
     code_challenge_methods_supported: ['S256'],
     dpop_signing_alg_values_supported: ['ES256'],
     authorization_challenge_endpoint: `${AS_URL}/authorize-challenge`, // draft-ietf-oauth-first-party-apps
+    lab_registration_endpoint: `${AS_URL}/register`,
+    lab_services: SERVICES,
     token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
     scopes_supported: Object.keys(SCOPE_DESCRIPTIONS),
   });

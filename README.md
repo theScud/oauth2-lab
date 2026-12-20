@@ -63,6 +63,7 @@ Work through these in order. Each lesson has concepts, a code tour, hands-on ste
 | 08 | [Security checklist & what's next](lessons/08-security-and-beyond.md) | OAuth 2.1, BCP, OIDC, capstone projects |
 | 09 | [DPoP](lessons/09-dpop.md) | Sender-constrained tokens: a stolen token is useless |
 | 10 | [Native login with passkeys](lessons/10-passkeys-native-login.md) | First-party apps: no web page, no secret, no password (WebAuthn + `/authorize-challenge`) |
+| 11 | [Accounts and single sign-on](lessons/11-accounts-and-sso.md) | Email/SMS codes, TOTP, verified sign-up, one login for many services (RFC 8707 + 8693), secure token storage |
 
 ## Code map
 
@@ -76,6 +77,8 @@ Work through these in order. Each lesson has concepts, a code tour, hands-on ste
 | `android/` | Android app: PKCE, DPoP and Passkey tabs (free to run) | [android/README.md](android/README.md) |
 | `src/shared/webauthn.js`, `cbor.js` | Passkey (WebAuthn) registration and login checks | lesson 10 |
 | `ios/` | iOS public client | PKCE tab and DPoP tab, see `ios/README.md` |
+| `src/accounts.js`, `src/shared/totp.js` | Users, codes, dev outbox, TOTP | lesson 11 |
+| `auth-sample/` | iOS + Android sample: SSO, refresh, OTP/TOTP, sign-up | [auth-sample/README.md](auth-sample/README.md) |
 | `src/shared/http.js` | Plumbing | nothing OAuth-specific; skim once |
 | `test/flow.test.js` | Executable spec | the rules, stated as assertions |
 
