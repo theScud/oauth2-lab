@@ -4,7 +4,7 @@
 import { test, after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 
 process.env.LAB_PORT_OFFSET = '13000';
 const { server: as } = await import('../src/auth-server.js');
@@ -274,4 +274,44 @@ test('revoking the refresh token (sign out) kills every service token of that lo
   await post('/revoke', { client_id: CLIENT, token: login.refresh_token });
   assert.equal((await get(`${TOKYO.resource}/api/notes`, tokyo)).status, 401);
   assert.equal((await tokenFor(login.refresh_token, BERLIN.resource)).error, 'invalid_grant');
+});
+
+// A DPoP key and proof, as the iOS and Android apps make them (RFC 9449).
+function dpopKey() {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const { kty, crv, x, y } = publicKey.export({ format: 'jwk' });
+  const b64 = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  return {
+    proof({ method, url, accessToken }) {
+      const header = b64({ typ: 'dpop+jwt', alg: 'ES256', jwk: { kty, crv, x, y } });
+      const claims = {
+        jti: randomUUID(), htm: method, htu: url, iat: Math.floor(Date.now() / 1000),
+        ...(accessToken && { ath: createHash('sha256').update(accessToken).digest('base64url') }),
+      };
+      const input = `${header}.${b64(claims)}`;
+      return `${input}.${sign('sha256', Buffer.from(input), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+    },
+  };
+}
+
+test('the account API takes a DPoP-bound token only with a proof from its key', async () => {
+  const s = await start('alice@example.com', ACCOUNT_RESOURCE);
+  const { body: done } = await step(s.session, { method: 'password', password: 'wonderland' });
+  const key = dpopKey();
+  const issued = await fetch(`${AS}/token`, {
+    method: 'POST',
+    headers: { DPoP: key.proof({ method: 'POST', url: `${AS}/token` }) },
+    body: new URLSearchParams({ grant_type: 'authorization_code', client_id: CLIENT, code: done.authorization_code, code_verifier: s.pkce.verifier }),
+  });
+  const token = (await issued.json()).access_token;
+
+  const url = `${AS}/account`;
+  const withProof = await fetch(url, { headers: { Authorization: `DPoP ${token}`, DPoP: key.proof({ method: 'GET', url, accessToken: token }) } });
+  assert.equal(withProof.status, 200);
+  assert.equal((await withProof.json()).sub, 'alice');
+  assert.equal((await get('/account', token)).status, 401, 'a Bearer copy of a DPoP-bound token is refused');
+  assert.equal((await fetch(url, { headers: { Authorization: `DPoP ${token}` } })).status, 401, 'no proof, no access');
+  const otherKey = dpopKey();
+  const stolen = await fetch(url, { headers: { Authorization: `DPoP ${token}`, DPoP: otherKey.proof({ method: 'GET', url, accessToken: token }) } });
+  assert.equal(stolen.status, 401, 'a proof from another key is refused');
 });
