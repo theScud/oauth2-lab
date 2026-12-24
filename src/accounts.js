@@ -6,6 +6,7 @@
 // ============================================================================
 import { scryptSync, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { logger, randomToken } from './shared/http.js';
+import { query } from './shared/db.js';
 
 const log = logger('AS');
 
@@ -29,23 +30,68 @@ export function checkPassword(stored, password) {
 // Users. id is the stable "sub" the rest of the system sees; email and phone
 // can change, so they're never used as ids.
 // ---------------------------------------------------------------------------
-export const users = new Map();
+// Stored in Postgres (table "users"): the whole user object as JSON, with email and
+// phone copied into their own columns so they can be looked up and kept unique.
+const USER_DEFAULTS = { email: null, emailVerified: false, phone: null, phoneVerified: false, totp: null };
 
-function addUser(user) {
-  users.set(user.id, { email: null, emailVerified: false, phone: null, phoneVerified: false, totp: null, ...user });
-  return users.get(user.id);
+export async function saveUser(user) {
+  const full = { ...USER_DEFAULTS, ...user };
+  await query(
+    `INSERT INTO users (id, email, phone, data) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, phone = EXCLUDED.phone, data = EXCLUDED.data`,
+    [full.id, full.email, full.phone, full],
+  );
+  return full;
 }
 
-addUser({
-  id: 'alice',
-  name: 'Alice Liddell',
-  password: hashPassword('wonderland'),
-  email: 'alice@example.com',
-  emailVerified: true,
-  phone: '+15550100001',
-  phoneVerified: true,
-});
-addUser({ id: 'bob', name: 'Bob the Builder', password: hashPassword('builder'), email: 'bob@example.com', emailVerified: true });
+export async function getUser(id) {
+  const { rows } = await query('SELECT data FROM users WHERE id = $1', [id]);
+  return rows[0]?.data ?? null;
+}
+
+// Passkeys (table "passkeys"): only the public key and sign counter are kept, never a secret.
+export async function savePasskey(credentialId, passkey) {
+  await query(
+    `INSERT INTO passkeys (credential_id, user_id, data) VALUES ($1, $2, $3)
+     ON CONFLICT (credential_id) DO UPDATE SET data = EXCLUDED.data`,
+    [credentialId, passkey.userId, passkey],
+  );
+}
+
+export async function getPasskey(credentialId) {
+  const { rows } = await query('SELECT data FROM passkeys WHERE credential_id = $1', [credentialId]);
+  return rows[0]?.data ?? null;
+}
+
+export async function listPasskeys() {
+  const { rows } = await query('SELECT credential_id, data FROM passkeys ORDER BY data->>\'createdAt\'');
+  return rows.map((r) => ({ credentialId: r.credential_id, ...r.data }));
+}
+
+// The two demo accounts from the lab's README. Inserted only if missing, so changes made
+// while the server runs (a new password, a new phone) survive a restart.
+export async function seedDemoAccounts() {
+  const demo = [
+    {
+      id: 'alice',
+      name: 'Alice Liddell',
+      password: hashPassword('wonderland'),
+      email: 'alice@example.com',
+      emailVerified: true,
+      phone: '+15550100001',
+      phoneVerified: true,
+    },
+    { id: 'bob', name: 'Bob the Builder', password: hashPassword('builder'), email: 'bob@example.com', emailVerified: true },
+  ];
+  for (const user of demo) {
+    const full = { ...USER_DEFAULTS, ...user };
+    await query(
+      `INSERT INTO users (id, email, phone, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING`,
+      [full.id, full.email, full.phone, full],
+    );
+  }
+}
+await seedDemoAccounts();
 
 /** 'email', 'phone' (E.164, e.g. +4915112345678), 'username', or null if it's none of them. */
 export function identifierType(value) {
@@ -61,16 +107,15 @@ export const normalizeIdentifier = (value = '') => {
   return v.startsWith('+') || /^[\d\s()-]+$/.test(v) ? v.replace(/[\s()-]/g, '') : v;
 };
 
-export function findUser(identifier) {
+/** The user whose id, email or phone is `identifier`, or null. */
+export async function findUser(identifier) {
   const v = normalizeIdentifier(identifier);
-  for (const user of users.values()) {
-    if (user.id === v || user.email === v || user.phone === v) return user;
-  }
-  return null;
+  const { rows } = await query('SELECT data FROM users WHERE id = $1 OR email = $1 OR phone = $1 LIMIT 1', [v]);
+  return rows[0]?.data ?? null;
 }
 
-export function createUser({ name, email = null, phone = null, passwordHash = null }) {
-  const user = addUser({
+export async function createUser({ name, email = null, phone = null, passwordHash = null }) {
+  const user = await saveUser({
     id: `u_${randomToken(6)}`,
     name,
     password: passwordHash,

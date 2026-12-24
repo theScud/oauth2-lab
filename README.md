@@ -1,8 +1,8 @@
 # OAuth 2.0 Lab
 
 Learn OAuth 2.0 by **running, reading and breaking** a small from-scratch implementation
-of every party in the protocol. No frameworks, no dependencies: plain Node.js, so every
-line of OAuth logic is in front of you.
+of every party in the protocol. No frameworks: plain Node.js, so every line of OAuth logic
+is in front of you. The one dependency is `pg`, the Postgres driver, for the lab's database.
 
 ```
             ┌──────────────────────────┐
@@ -27,7 +27,8 @@ line of OAuth logic is in front of you.
 
 ## Quick start
 
-Requires Node 20+.
+Requires Node 20+ and a Postgres database. The easy way is `./scripts/bootstrap.sh`, which
+installs the tools and starts a local database (`mise run db-start`, on port 54330).
 
 ```bash
 npm start          # starts all three servers
@@ -64,6 +65,7 @@ Work through these in order. Each lesson has concepts, a code tour, hands-on ste
 | 09 | [DPoP](lessons/09-dpop.md) | Sender-constrained tokens: a stolen token is useless |
 | 10 | [Native login with passkeys](lessons/10-passkeys-native-login.md) | First-party apps: no web page, no secret, no password (WebAuthn + `/authorize-challenge`) |
 | 11 | [Accounts and single sign-on](lessons/11-accounts-and-sso.md) | Email/SMS codes, TOTP, verified sign-up, one login for many services (RFC 8707 + 8693), secure token storage |
+| 12 | [Signed JWT access tokens](lessons/12-signed-jwt-access-tokens.md) | *Plan.* Self-contained tokens (RFC 9068), ES256 signing, the verification rules that block forgery |
 
 ## Code map
 
@@ -101,7 +103,6 @@ Useful pages while learning:
 
 ## ⚠️ This is teaching code
 
-It deliberately omits things production needs: HTTPS, persistent storage, hashed client
-secrets, rate limiting, CSRF/clickjacking protection on the consent form, real user
+It deliberately omits things production needs: HTTPS, hashed client secrets, rate limiting, CSRF/clickjacking protection on the consent form, real user
 sessions on the AS, and audit logging. Lesson 08 lists the gaps. Use a maintained library
 or provider (Keycloak, Auth0, Okta, Ory, etc.) for real systems.

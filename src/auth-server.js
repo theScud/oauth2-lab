@@ -32,12 +32,14 @@ import {
   escapeHtml, parseBasicAuth, safeEqual, page, logger, short,
 } from './shared/http.js';
 import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
+import { createSigningKey, signJwt } from './shared/jwt.js';
 import { verifyRegistration, verifyAssertion, WebAuthnError } from './shared/webauthn.js';
 import {
   AS_URL, CLIENT_URL, PORTS, DEBUG_PAGE_ENABLED, APPLE_APP_IDS, ANDROID_APPS, SERVICES, ACCOUNT_RESOURCE, OUTBOX_ENABLED,
 } from './shared/config.js';
 import {
-  users, findUser, createUser, identifierType, normalizeIdentifier, hashPassword, checkPassword, accountView, mask,
+  getUser, saveUser, findUser, createUser, savePasskey, getPasskey, listPasskeys,
+  identifierType, normalizeIdentifier, hashPassword, checkPassword, accountView, mask,
   newOtp, otpMatches, OTP_TTL, MAX_ATTEMPTS, deliver, outboxFor,
 } from './accounts.js';
 import { newTotpSecret, verifyTotp, otpauthUri } from './shared/totp.js';
@@ -48,6 +50,10 @@ const now = () => Math.floor(Date.now() / 1000);
 const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'; // RFC 8693
 const ACCESS_TOKEN_TTL = Number(process.env.ACCESS_TOKEN_TTL ?? 120); // seconds — short on purpose
 const CODE_TTL = 60; // authorization codes should live seconds, not minutes
+// Access tokens are signed JWTs (src/shared/jwt.js). Set ACCESS_TOKEN_FORMAT=opaque
+// to get the random strings the early lessons describe.
+const ACCESS_TOKEN_FORMAT = process.env.ACCESS_TOKEN_FORMAT ?? 'jwt';
+const SIGNING_KEY = createSigningKey(); // private key stays in this process; public half goes in the JWKS (step 2)
 
 // ---------------------------------------------------------------------------
 // Client registry. In reality a developer registers their app with the AS
@@ -135,7 +141,6 @@ const scopesFor = (resource, scopes) =>
 const authCodes = new Map(); // code  -> { clientId, userId, redirectUri, scopes, codeChallenge, expiresAt }
 const accessTokens = new Map(); // token -> { clientId, userId, scopes, expiresAt, grantId }
 const refreshTokens = new Map(); // token -> { clientId, userId, scopes, grantId }
-const passkeys = new Map(); // credential id (base64url) -> { userId, publicKeyJwk, signCount, createdAt }
 const pendingRegistrations = new Map(); // registration_session -> { userId, challenge, expiresAt }
 const authSessions = new Map(); // auth_session -> { clientId, scopes, codeChallenge, challenge, expiresAt }
 // grantId ties together every token that descends from ONE user approval,
@@ -239,7 +244,7 @@ async function authorizePost(res, p) {
     });
   }
 
-  const user = findUser(p.username ?? '');
+  const user = await findUser(p.username ?? '');
   if (!user || !checkPassword(user.password, p.password)) {
     log(`failed login for "${p.username}"`);
     return renderConsent(res, p, v.client, v.scopes, 'Invalid username or password');
@@ -451,12 +456,31 @@ function grantTokenExchange(res, client, p) {
 }
 
 function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, grantId, withRefreshToken, jkt, aud, refreshAud = aud, extra = {} }) {
-  // Opaque tokens: random strings that mean nothing on their own. The resource
-  // server must ask us (introspection) what they mean. Lesson 05 compares with JWTs.
-  const accessToken = randomToken();
+  const issuedAt = now();
+  const expiresAt = issuedAt + ACCESS_TOKEN_TTL;
+  // The record below is the source of truth for introspection and revocation.
   // jkt = thumbprint of the client's DPoP key. Set = sender-constrained token, unset = plain bearer token.
   // aud = the one resource this token is for (RFC 8707). grantScopes = everything the user granted.
-  accessTokens.set(accessToken, { clientId, userId, scopes, grantScopes: refreshScopes, expiresAt: now() + ACCESS_TOKEN_TTL, grantId, jkt, aud });
+  const record = { clientId, userId, scopes, grantScopes: refreshScopes, expiresAt, grantId, jkt, aud };
+  let accessToken;
+  if (ACCESS_TOKEN_FORMAT === 'opaque') {
+    // Opaque: a random string that means nothing on its own. Only introspection can say what it means.
+    accessToken = randomToken();
+  } else {
+    // JWT (RFC 9068): the claims travel inside the token, signed by the AS.
+    accessToken = signJwt({
+      iss: AS_URL,
+      client_id: clientId,
+      ...(userId && { sub: userId }),
+      ...(aud && { aud }),
+      scope: scopes.join(' '),
+      iat: issuedAt,
+      exp: expiresAt,
+      jti: randomToken(16), // unique ID for this token (used for revocation in step 5 or later)
+      ...(jkt && { cnf: { jkt } }), // DPoP binding travels in the token too
+    }, SIGNING_KEY);
+  }
+  accessTokens.set(accessToken, record);
 
   const body = {
     ...extra,
@@ -477,7 +501,7 @@ function issueTokens(res, { clientId, userId, scopes, refreshScopes = scopes, gr
 // ============================================================================
 //  3. INTROSPECTION  (RFC 7662) — the resource server asks about a token
 // ============================================================================
-function introspect(req, res, p) {
+async function introspect(req, res, p) {
   const caller = authenticateClient(req, p);
   if (!caller?.canIntrospect) return invalidClient(res);
 
@@ -488,12 +512,13 @@ function introspect(req, res, p) {
     return sendJson(res, 200, { active: false });
   }
   log(`introspect ${short(p.token)} -> active [${t.scopes.join(' ')}]`);
+  const owner = t.userId ? await getUser(t.userId) : null;
   sendJson(res, 200, {
     active: true,
     scope: t.scopes.join(' '),
     client_id: t.clientId,
     ...(t.userId && { sub: t.userId }), // "subject" = the user. Absent for machine tokens.
-    ...(t.userId && users.get(t.userId) && { name: users.get(t.userId).name }),
+    ...(owner && { name: owner.name }),
     ...(t.aud && { aud: t.aud }), // the resource this token is for: the RS must check it's itself
     exp: t.expiresAt,
     token_type: t.jkt ? 'DPoP' : 'Bearer',
@@ -576,8 +601,8 @@ function assetLinks(res) {
 // A passkey is added to an account that already exists, so the user proves who
 // they are first. Here with the lab password; a real app does this right after
 // a normal sign-in, or at sign-up.
-function passkeyRegisterOptions(res, p) {
-  const user = findUser(p.username ?? '');
+async function passkeyRegisterOptions(res, p) {
+  const user = await findUser(p.username ?? '');
   if (!user || !checkPassword(user.password, p.password)) {
     return sendJson(res, 401, { error: 'access_denied', error_description: 'Invalid username or password' });
   }
@@ -598,7 +623,7 @@ function passkeyRegisterOptions(res, p) {
 }
 
 // --- Registration, step 2: store the public key ---
-function passkeyRegister(res, p) {
+async function passkeyRegister(res, p) {
   const pending = pendingRegistrations.get(p.registration_session);
   pendingRegistrations.delete(p.registration_session); // single use, like every challenge
   if (!pending || pending.expiresAt < now()) {
@@ -619,7 +644,7 @@ function passkeyRegister(res, p) {
     log(`passkey registration rejected: ${err.message}`);
     return sendJson(res, 400, { error: 'invalid_request', error_description: err.message });
   }
-  passkeys.set(credential.credentialId, {
+  await savePasskey(credential.credentialId, {
     userId: pending.userId,
     publicKeyJwk: credential.publicKeyJwk,
     signCount: credential.signCount,
@@ -691,7 +716,7 @@ function openSession(res, p) {
 }
 
 // Round 1: the app says what it wants and, optionally, who the user is.
-function startChallenge(res, p) {
+async function startChallenge(res, p) {
   const session = openSession(res, p);
   if (!session) return;
   const id = randomToken(16);
@@ -702,8 +727,8 @@ function startChallenge(res, p) {
       return challengeError(res, 400, 'invalid_request', 'identifier must be an email address, a phone number in +E.164 form (e.g. +4915112345678), or a username');
     }
     session.identifier = normalizeIdentifier(p.identifier);
-    session.userId = findUser(p.identifier)?.id ?? null;
-    extra.methods = firstFactorMethods(session);
+    session.userId = (await findUser(p.identifier))?.id ?? null;
+    extra.methods = await firstFactorMethods(session);
   }
   authSessions.set(id, session);
   log(`auth_session ${short(id)} opened for ${session.clientId}${session.identifier ? ` (${session.identifier})` : ''}`);
@@ -715,14 +740,14 @@ function startChallenge(res, p) {
 // test who has an account here ("account enumeration").
 // Trade-off: for a known account we offer only what it has (e.g. no SMS code
 // without a verified phone), which is friendlier and leaks a little.
-function firstFactorMethods(session) {
-  const user = users.get(session.userId);
+async function firstFactorMethods(session) {
+  const user = await getUser(session.userId);
   if (!user) return { email: ['password', 'email_otp'], phone: ['password', 'sms_otp'], username: ['password'] }[session.identifierType];
   return ['password', user.emailVerified && 'email_otp', user.phoneVerified && 'sms_otp'].filter(Boolean);
 }
 
 // Later rounds.
-function continueChallenge(res, p) {
+async function continueChallenge(res, p) {
   const id = p.auth_session;
   const session = authSessions.get(id);
   if (!session || session.expiresAt < now()) {
@@ -739,25 +764,26 @@ function continueChallenge(res, p) {
   return session.registration ? continueRegistration(res, id, session, p) : continueLogin(res, id, session, p);
 }
 
-function continueLogin(res, id, session, p) {
+async function continueLogin(res, id, session, p) {
   const method = p.method;
   if (session.stage === 'totp' && method !== 'totp') {
     return challengeError(res, 400, 'invalid_request', 'Next step: the code from your authenticator app (method=totp)', { auth_session: id, methods: ['totp'] });
   }
   if (session.stage === 'first') {
-    const offered = session.identifier ? firstFactorMethods(session) : [];
+    const offered = session.identifier ? await firstFactorMethods(session) : [];
     if (!offered.includes(method)) {
       return challengeError(res, 400, 'invalid_request', session.identifier
         ? `method must be one of: ${offered.join(', ')}`
         : 'Start again with an identifier (email, phone or username) to use a password or a code', { auth_session: id });
     }
   }
-  const user = users.get(session.userId) ?? null;
+  const user = (await getUser(session.userId)) ?? null;
 
   // Codes: the first call (no code) sends one, the second checks it.
   if ((method === 'email_otp' || method === 'sms_otp') && !p.code) return sendLoginCode(res, id, session, user, method);
 
   if (!checkFactor(session, user, method, p)) return wrongAnswer(res, id, session);
+  if (method === 'totp') await saveUser(user); // remembers lastStep, so a code can't be replayed
 
   // Second factor: an account with an authenticator app needs its code too.
   if (session.stage === 'first' && user.totp?.enabled) {
@@ -837,11 +863,11 @@ function wrongAnswer(res, id, session) {
   });
 }
 
-function finishPasskey(res, id, session, p) {
-  const stored = passkeys.get(p.credential_id);
+async function finishPasskey(res, id, session, p) {
+  const stored = await getPasskey(p.credential_id);
   if (!stored) {
     return challengeError(res, 400, 'access_denied',
-      'No passkey with this id is registered here. (On the hosted lab a restart forgets every passkey: register again.)');
+      'No passkey with this id is registered here. Register one first (passkey registration).');
   }
   try {
     const { signCount } = verifyAssertion({
@@ -853,7 +879,7 @@ function finishPasskey(res, id, session, p) {
       authenticatorData: p.authenticator_data,
       signature: p.signature,
     });
-    stored.signCount = signCount;
+    await savePasskey(p.credential_id, { ...stored, signCount });
   } catch (err) {
     if (!(err instanceof WebAuthnError)) throw err;
     return challengeError(res, 400, 'access_denied', `Passkey check failed: ${err.message}`);
@@ -888,7 +914,7 @@ function completeSession(res, id, session, userId, how) {
 // Same auth_session mechanics: start → code sent → verify → authorization_code.
 // The account only exists once the code is verified, so nobody can sign up with
 // an address they don't control.
-function register(res, p) {
+async function register(res, p) {
   log(`POST /register identifier=${p.identifier ?? ''}`);
   const session = openSession(res, p);
   if (!session) return;
@@ -907,14 +933,14 @@ function register(res, p) {
     identifier,
     name,
     passwordHash: p.password ? hashPassword(p.password) : null, // hashed right away: never kept in clear
-    existing: Boolean(findUser(identifier)),
+    existing: Boolean(await findUser(identifier)),
   };
   const id = randomToken(16);
   authSessions.set(id, session);
-  sendVerificationCode(res, id, session);
+  return sendVerificationCode(res, id, session);
 }
 
-function sendVerificationCode(res, id, session) {
+async function sendVerificationCode(res, id, session) {
   if (++session.codesSent > MAX_CODES_SENT) {
     return challengeError(res, 400, 'invalid_request', 'Too many codes sent: start again later', { auth_session: id });
   }
@@ -941,13 +967,13 @@ function sendVerificationCode(res, id, session) {
   });
 }
 
-function continueRegistration(res, id, session, p) {
+async function continueRegistration(res, id, session, p) {
   if (p.method === 'resend') return sendVerificationCode(res, id, session);
   if (p.method !== 'verify') return challengeError(res, 400, 'invalid_request', 'method must be "verify" or "resend"', { auth_session: id });
   const otp = session.otp;
   if (!(otp?.expiresAt >= now() && otpMatches(otp.code, p.code))) return wrongAnswer(res, id, session);
   const r = session.registration;
-  const user = createUser({ name: r.name, passwordHash: r.passwordHash, [r.type]: r.identifier });
+  const user = await createUser({ name: r.name, passwordHash: r.passwordHash, [r.type]: r.identifier });
   completeSession(res, id, session, user.id, `sign-up with verified ${r.type}`);
 }
 
@@ -959,7 +985,7 @@ function continueRegistration(res, id, session, p) {
 // ============================================================================
 const pendingContacts = new Map(); // verification_id -> { userId, type, value, code, expiresAt, attempts }
 
-function accountUser(req, res) {
+async function accountUser(req, res) {
   const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
   const token = match && accessTokens.get(match[1]);
   const deny = (status, error, description) => {
@@ -972,11 +998,11 @@ function accountUser(req, res) {
   if (!token || token.expiresAt < now() || !token.userId) return deny(401, 'invalid_token', 'The access token is invalid or expired');
   if (token.aud !== ACCOUNT_RESOURCE) return deny(401, 'invalid_token', `This token is for ${token.aud ?? 'no particular resource'}, not ${ACCOUNT_RESOURCE}`);
   if (!token.scopes.includes('account')) return deny(403, 'insufficient_scope', 'This endpoint requires scope account');
-  return users.get(token.userId);
+  return getUser(token.userId);
 }
 
 async function accountApi(req, res, path) {
-  const user = accountUser(req, res);
+  const user = await accountUser(req, res);
   if (!user) return;
   const p = req.method === 'POST' ? await readForm(req) : {};
   log(`${req.method} ${path} for ${user.id}`);
@@ -991,7 +1017,7 @@ async function accountApi(req, res, path) {
       const type = identifierType(p.value);
       if (type !== 'email' && type !== 'phone') return bad('invalid_request', 'value must be an email address or a +E.164 phone number');
       const value = normalizeIdentifier(p.value);
-      const owner = findUser(value);
+      const owner = await findUser(value);
       const taken = Boolean(owner && owner.id !== user.id);
       const id = randomToken(16);
       const code = newOtp();
@@ -1015,6 +1041,7 @@ async function accountApi(req, res, path) {
       pendingContacts.delete(p.verification_id);
       if (v.type === 'email') Object.assign(user, { email: v.value, emailVerified: true });
       else Object.assign(user, { phone: v.value, phoneVerified: true });
+      await saveUser(user);
       log(`${user.id} verified ${v.type} ${mask(v.value)}`);
       return sendJson(res, 200, accountView(user));
     }
@@ -1025,6 +1052,7 @@ async function accountApi(req, res, path) {
       if (user.totp?.enabled) return sendJson(res, 409, { error: 'already_enabled', error_description: 'Turn the authenticator off first' });
       const secret = newTotpSecret();
       user.totp = { secret, enabled: false, lastStep: 0 };
+      await saveUser(user);
       return sendJson(res, 200, {
         secret,
         otpauth_uri: otpauthUri({ secret, account: user.email ?? user.phone ?? user.id, issuer: 'OAuth Lab' }),
@@ -1041,6 +1069,7 @@ async function accountApi(req, res, path) {
       if (step === null) return bad('access_denied', 'Wrong code. Check that the device clock is correct.');
       if (confirming) Object.assign(user.totp, { enabled: true, lastStep: step });
       else user.totp = null;
+      await saveUser(user);
       log(`${user.id} ${confirming ? 'enabled' : 'disabled'} the authenticator`);
       return sendJson(res, 200, accountView(user));
     }
@@ -1133,8 +1162,9 @@ function metadata(res) {
   });
 }
 
-function debug(res) {
+async function debug(res) {
   const t = now();
+  const passkeyRows = (await listPasskeys()).map((k) => [k.credentialId, k]);
   const ttl = (exp) => (exp > t ? `${exp - t}s` : 'EXPIRED');
   const table = (headers, map, cells) => {
     const rows = [...map].map(([k, v]) => `<tr><td><code>${escapeHtml(short(k))}</code></td>${cells(v).map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`);
@@ -1151,6 +1181,6 @@ function debug(res) {
       <h3>Refresh tokens</h3>
       ${table(['token', 'client', 'user', 'scopes', 'grant'], refreshTokens, (v) => [v.clientId, v.userId, v.scopes.join(' '), v.grantId])}
       <h3>Passkeys (public keys only — the private keys never leave the devices)</h3>
-      ${table(['credential id', 'user', 'signCount', 'registered'], passkeys, (v) => [v.userId, String(v.signCount), new Date(v.createdAt).toISOString()])}`,
+      ${table(['credential id', 'user', 'signCount', 'registered'], passkeyRows, (v) => [v.userId, String(v.signCount), new Date(v.createdAt).toISOString()])}`,
   }));
 }

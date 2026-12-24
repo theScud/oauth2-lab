@@ -68,4 +68,4 @@ scan the QR code with any TOTP app, or compute a code in the repo root:
 node -e "import('./src/shared/totp.js').then(m => console.log(m.totp('SECRET')))"
 ```
 
-The servers keep everything in memory: new accounts and notes are gone after a restart.
+Accounts, passkeys, notes and profiles are kept in Postgres, so they survive a restart. Sessions and tokens are still in memory, so you sign in again after a restart.

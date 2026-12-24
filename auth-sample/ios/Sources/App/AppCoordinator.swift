@@ -1,3 +1,5 @@
+// xcode: set sdk=iOS
+
 import Foundation
 import Observation
 
@@ -27,7 +29,9 @@ final class AppCoordinator {
     let api: APIClient
 
     init() {
-        http = HTTPClient(log: log)
+        let keychain = Keychain(service: "com.oauthlab.accounts")
+        TokenManager.forgetLoginAfterReinstall(keychain) // before the key is loaded
+        http = HTTPClient(log: log, dpop: DPoPKey.loadOrCreate(keychain))
         auth = AuthAPI(http: http)
         tokens = TokenManager(api: auth)
         api = APIClient(http: http, tokens: tokens)

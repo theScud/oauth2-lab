@@ -5,10 +5,10 @@
 #
 # What it does:
 #   1. Installs mise if it is missing (via the official installer).
-#   2. Installs the pinned tools from mise.toml (Node 22, Temurin 17, Tuist).
+#   2. Installs the pinned tools from mise.toml (Node 22, Temurin 17, Tuist, Postgres 18).
 #   3. Checks the platform-specific tools that mise cannot install
 #      (Xcode for iOS, Android SDK for Android) and tells you what is missing.
-#   4. Runs `npm test` to confirm the lab works.
+#   4. Starts the local Postgres and runs `npm test` to confirm the lab works.
 #
 # Safe to re-run: every step is idempotent.
 
@@ -75,6 +75,9 @@ else
 fi
 
 # 4. Smoke test ----------------------------------------------------------------
+info "Starting the local Postgres (data in .data/pg)"
+mise run db-start
+
 info "Running npm test"
 mise exec -- npm test
 

@@ -5,18 +5,41 @@
 #   node  22  -> render.yaml uses NODE_VERSION 22; package.json needs >=20
 #   java  17  -> android/ and auth-sample/android/ compile for JVM 17
 #   tuist     -> generates the iOS Xcode projects (ios/, auth-sample/ios/)
+#   postgres  -> the lab database (accounts, passkeys, notes, profiles); data in .data/pg
 
 [tools]
 node = "22"
 java = "temurin-17"
 tuist = "4.220.2"
+postgres = "18.7"
+
+[env]
+# Local lab database, started by `mise run db-start`. Tests and `mise run start` need it.
+DATABASE_URL = "postgres://postgres@localhost:54330/oauth2lab"
+
+[tasks.db-start]
+description = "Start the local Postgres (creates .data/pg and the oauth2lab database the first time)"
+run = """
+set -e
+mkdir -p .data
+[ -d .data/pg ] || initdb -D .data/pg -U postgres --auth=trust >/dev/null
+pg_ctl -D .data/pg status >/dev/null 2>&1 || pg_ctl -D .data/pg -o "-p 54330 -k $PWD/.data" -l .data/pg.log -w start >/dev/null
+psql -h localhost -p 54330 -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'oauth2lab'" | grep -q 1 || createdb -h localhost -p 54330 -U postgres oauth2lab
+echo "Postgres is running on localhost:54330 (database oauth2lab)"
+"""
+
+[tasks.db-stop]
+description = "Stop the local Postgres (data is kept in .data/pg)"
+run = "pg_ctl -D .data/pg stop"
 
 [tasks.test]
 description = "Run the executable OAuth spec"
+depends = ["db-start"]
 run = "npm test"
 
 [tasks.start]
 description = "Start the auth server, resource server and demo client"
+depends = ["db-start"]
 run = "npm start"
 
 [tasks.ios]
