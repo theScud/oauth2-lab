@@ -13,6 +13,9 @@
     "rs": "node src/resource-server.js",
     "client": "node src/client.js",
     "bot": "node src/bot.js",
-    "test": "LAB_QUIET=1 LAB_PORT_OFFSET=10000 node --test test/*.test.js"
+    "test": "LAB_QUIET=1 LAB_PORT_OFFSET=10000 LAB_RESET_DB=1 node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

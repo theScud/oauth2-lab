@@ -20,6 +20,7 @@
 import { serve, sendJson, readJsonOrForm, basicAuthHeader, logger, short } from './shared/http.js';
 import { AS_URL, RS_URL, PORTS, SERVICES } from './shared/config.js';
 import { verifyDPoPProof, DPoPError } from './shared/dpop.js';
+import { query } from './shared/db.js';
 
 const log = logger('RS');
 const REALM = 'notes-api';
@@ -27,22 +28,42 @@ const REALM = 'notes-api';
 // The RS is itself registered at the AS so it can call /introspect.
 const CREDENTIALS = { id: 'notes-api', secret: 'notes-api-secret' };
 
-// The data being protected. Keyed by "sub" (subject = user id from the AS).
-const profiles = new Map([
-  ['alice', { name: 'Alice Liddell', email: 'alice@example.com' }],
-  ['bob', { name: 'Bob the Builder', email: 'bob@example.com' }],
-]);
-const notes = new Map([
-  ['alice', ['Follow the white rabbit', 'Tea party at 6']],
-  ['bob', ['Can we fix it?']],
-]);
+// The data being protected, in Postgres (tables "profiles" and "notes"). Keyed by
+// service and "sub" (subject = user id from the AS). The original /api/* endpoints
+// use the service "api". Each Notes service keeps its own profile and notes.
+const SEED_NOTES = [
+  ['api', 'alice', ['Follow the white rabbit', 'Tea party at 6']],
+  ['api', 'bob', ['Can we fix it?']],
+  ['berlin', 'alice', ["Currywurst at Konnopke's", 'Museum Island on Sunday']],
+  ['singapore', 'alice', ['Chicken rice at Maxwell']],
+];
+const SEED_PROFILES = [
+  ['api', 'alice', { name: 'Alice Liddell', email: 'alice@example.com' }],
+  ['api', 'bob', { name: 'Bob the Builder', email: 'bob@example.com' }],
+];
+// Demo data goes in only once, so notes added while the server runs survive a restart.
+for (const [service, owner, texts] of SEED_NOTES) {
+  const { rows } = await query('SELECT 1 FROM notes WHERE service = $1 AND owner = $2 LIMIT 1', [service, owner]);
+  if (!rows.length) for (const text of texts) await addNote(service, owner, text);
+}
+for (const [service, owner, data] of SEED_PROFILES) {
+  await query('INSERT INTO profiles (service, owner, data) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [service, owner, data]);
+}
 
-// Per service, per user ("<service>:<sub>"). Same person, different profile and notes in each.
-const serviceProfiles = new Map();
-const serviceNotes = new Map([
-  ['berlin:alice', ['Currywurst at Konnopke\'s', 'Museum Island on Sunday']],
-  ['singapore:alice', ['Chicken rice at Maxwell']],
-]);
+const notesFor = async (service, owner) =>
+  (await query('SELECT text FROM notes WHERE service = $1 AND owner = $2 ORDER BY id', [service, owner])).rows.map((r) => r.text);
+async function addNote(service, owner, text) {
+  await query('INSERT INTO notes (service, owner, text) VALUES ($1, $2, $3)', [service, owner, text]);
+}
+const getProfile = async (service, owner) =>
+  (await query('SELECT data FROM profiles WHERE service = $1 AND owner = $2', [service, owner])).rows[0]?.data ?? null;
+async function saveProfile(service, owner, data) {
+  await query(
+    `INSERT INTO profiles (service, owner, data) VALUES ($1, $2, $3)
+     ON CONFLICT (service, owner) DO UPDATE SET data = EXCLUDED.data`,
+    [service, owner, data],
+  );
+}
 
 export const server = serve('RS', PORTS.RS, async (req, res, url) => {
   const serviceRoute = /^\/services\/([a-z]+)\/api\/(profile|notes)$/.exec(url.pathname);
@@ -53,16 +74,17 @@ export const server = serve('RS', PORTS.RS, async (req, res, url) => {
       const token = await requireToken(req, res, 'profile', null);
       if (!token) return;
       if (!token.sub) return sendJson(res, 403, { error: 'no_user', error_description: 'This token belongs to a machine client, not a user' });
-      return sendJson(res, 200, { sub: token.sub, ...profiles.get(token.sub) });
+      return sendJson(res, 200, { sub: token.sub, ...(await getProfile('api', token.sub)) });
     }
 
     case 'GET /api/notes': {
       const token = await requireToken(req, res, 'notes:read', null);
       if (!token) return;
-      if (token.sub) return sendJson(res, 200, { owner: token.sub, notes: notes.get(token.sub) ?? [] });
+      if (token.sub) return sendJson(res, 200, { owner: token.sub, notes: await notesFor('api', token.sub) });
       // A machine client (client_credentials) acts on its own behalf, not a user's:
       // give it an aggregate report rather than anyone's private notes.
-      return sendJson(res, 200, { report: [...notes].map(([user, list]) => ({ user, count: list.length })) });
+      const counts = await query('SELECT owner, count(*)::int AS count FROM notes WHERE service = $1 GROUP BY owner ORDER BY owner', ['api']);
+      return sendJson(res, 200, { report: counts.rows.map((r) => ({ user: r.owner, count: r.count })) });
     }
 
     case 'POST /api/notes': {
@@ -73,9 +95,8 @@ export const server = serve('RS', PORTS.RS, async (req, res, url) => {
       if (typeof text !== 'string' || !text.trim() || text.length > 200) {
         return sendJson(res, 400, { error: 'invalid_note', error_description: 'text must be 1-200 characters' });
       }
-      if (!notes.has(token.sub)) notes.set(token.sub, []);
-      notes.get(token.sub).push(text.trim());
-      return sendJson(res, 201, { owner: token.sub, notes: notes.get(token.sub) });
+      await addNote('api', token.sub, text.trim());
+      return sendJson(res, 201, { owner: token.sub, notes: await notesFor('api', token.sub) });
     }
 
     default:
@@ -91,12 +112,12 @@ async function handleService(req, res, service, what) {
   if (!token) return;
   if (!token.sub) return sendJson(res, 403, { error: 'no_user', error_description: 'Only users have profiles and notes' });
 
-  const key = `${service.id}:${token.sub}`;
-  if (!serviceProfiles.has(key)) {
+  let profile = await getProfile(service.id, token.sub);
+  if (!profile) {
     // First visit to this service: a fresh profile, seeded from the account's name.
-    serviceProfiles.set(key, { display_name: token.name ?? token.sub, bio: '', joined: new Date().toISOString() });
+    profile = { display_name: token.name ?? token.sub, bio: '', joined: new Date().toISOString() };
+    await saveProfile(service.id, token.sub, profile);
   }
-  const profile = serviceProfiles.get(key);
   const view = () => ({ service: service.id, service_name: service.name, sub: token.sub, ...profile });
 
   if (what === 'profile' && req.method === 'GET') return sendJson(res, 200, view());
@@ -110,17 +131,17 @@ async function handleService(req, res, service, what) {
       }
       profile[field] = value;
     }
+    await saveProfile(service.id, token.sub, profile);
     return sendJson(res, 200, view());
   }
 
-  const list = serviceNotes.get(key) ?? [];
-  if (req.method === 'GET') return sendJson(res, 200, { service: service.id, owner: token.sub, notes: list });
+  if (req.method === 'GET') return sendJson(res, 200, { service: service.id, owner: token.sub, notes: await notesFor(service.id, token.sub) });
   const { text } = await readJsonOrForm(req);
   if (typeof text !== 'string' || !text.trim() || text.length > 200) {
     return sendJson(res, 400, { error: 'invalid_note', error_description: 'text must be 1-200 characters' });
   }
-  serviceNotes.set(key, [...list, text.trim()]);
-  return sendJson(res, 201, { service: service.id, owner: token.sub, notes: serviceNotes.get(key) });
+  await addNote(service.id, token.sub, text.trim());
+  return sendJson(res, 201, { service: service.id, owner: token.sub, notes: await notesFor(service.id, token.sub) });
 }
 
 // ---------------------------------------------------------------------------

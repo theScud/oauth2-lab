@@ -6,3 +6,4 @@ ios/Derived/
 auth-sample/ios/*.xcodeproj/
 auth-sample/ios/*.xcworkspace/
 auth-sample/ios/Derived/
+.data/
