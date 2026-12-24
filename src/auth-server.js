@@ -986,18 +986,35 @@ async function continueRegistration(res, id, session, p) {
 const pendingContacts = new Map(); // verification_id -> { userId, type, value, code, expiresAt, attempts }
 
 async function accountUser(req, res) {
-  const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
-  const token = match && accessTokens.get(match[1]);
+  // Same two schemes as the Resource Server: Bearer for plain tokens, DPoP for tokens bound to a key.
+  const match = /^(Bearer|DPoP)\s+(\S+)$/i.exec(req.headers.authorization ?? '');
+  const token = match && accessTokens.get(match[2]);
   const deny = (status, error, description) => {
     log(`${req.method} ${req.url} -> ${status} ${error}`);
     sendJson(res, status, { error, error_description: description }, {
-      'WWW-Authenticate': `Bearer realm="account", error="${error}", error_description="${description}"`,
+      'WWW-Authenticate': `${match?.[1].toLowerCase() === 'dpop' ? 'DPoP' : 'Bearer'} realm="account", error="${error}", error_description="${description}"`,
     });
     return null;
   };
   if (!token || token.expiresAt < now() || !token.userId) return deny(401, 'invalid_token', 'The access token is invalid or expired');
   if (token.aud !== ACCOUNT_RESOURCE) return deny(401, 'invalid_token', `This token is for ${token.aud ?? 'no particular resource'}, not ${ACCOUNT_RESOURCE}`);
   if (!token.scopes.includes('account')) return deny(403, 'insufficient_scope', 'This endpoint requires scope account');
+
+  // A token bound to a key (cnf.jkt) only works with a fresh proof from that key.
+  if (token.jkt) {
+    if (match[1].toLowerCase() !== 'dpop') return deny(401, 'invalid_token', 'This token is DPoP-bound: send "Authorization: DPoP <token>" plus a DPoP proof');
+    let proof;
+    try {
+      const path = new URL(req.url, AS_URL).pathname;
+      proof = verifyDPoPProof(req.headers.dpop, { method: req.method, url: AS_URL + path, accessToken: match[2] });
+    } catch (err) {
+      if (err instanceof DPoPError) return deny(401, 'invalid_dpop_proof', err.message);
+      throw err;
+    }
+    if (proof.jkt !== token.jkt) return deny(401, 'invalid_dpop_proof', 'Proof is signed by a different key than the one this token is bound to');
+  } else if (match[1].toLowerCase() === 'dpop') {
+    return deny(401, 'invalid_token', 'This token is not DPoP-bound: send it with the Bearer scheme');
+  }
   return getUser(token.userId);
 }
 
