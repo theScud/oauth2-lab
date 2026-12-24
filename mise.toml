@@ -1,0 +1,35 @@
+# Toolchain for the OAuth Lab. Install mise, then run ./scripts/bootstrap.sh
+# (or `mise install` if you only want the tools).
+#
+# Pins match what the repo expects:
+#   node  22  -> render.yaml uses NODE_VERSION 22; package.json needs >=20
+#   java  17  -> android/ and auth-sample/android/ compile for JVM 17
+#   tuist     -> generates the iOS Xcode projects (ios/, auth-sample/ios/)
+
+[tools]
+node = "22"
+java = "temurin-17"
+tuist = "4.220.2"
+
+[tasks.test]
+description = "Run the executable OAuth spec"
+run = "npm test"
+
+[tasks.start]
+description = "Start the auth server, resource server and demo client"
+run = "npm start"
+
+[tasks.ios]
+description = "Generate the iOS PKCE/DPoP/Passkey workspace"
+dir = "ios"
+run = "tuist generate --no-open"
+
+[tasks.ios-sample]
+description = "Generate the iOS auth-sample workspace"
+dir = "auth-sample/ios"
+run = "tuist generate --no-open"
+
+[tasks.android]
+description = "Build the Android demo app (needs Android SDK via Android Studio)"
+dir = "android"
+run = "./gradlew assembleDebug"
