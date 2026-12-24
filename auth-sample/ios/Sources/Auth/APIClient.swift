@@ -16,10 +16,10 @@ struct APIClient {
     }
 
     private func send(_ method: String, _ url: URL, form: [(String, String)]? = nil, resource: String) async throws -> HTTPClient.Response {
-        var response = try await http.send(method, url, form: form, bearer: try await tokens.token(for: resource))
+        var response = try await http.send(method, url, form: form, bearer: try await tokens.token(for: resource), useDPoP: true)
         if response.status == 401 {
             tokens.invalidate(resource)
-            response = try await http.send(method, url, form: form, bearer: try await tokens.token(for: resource))
+            response = try await http.send(method, url, form: form, bearer: try await tokens.token(for: resource), useDPoP: true)
         }
         return response
     }

@@ -127,8 +127,9 @@ struct AuthAPI {
         _ = try await http.send("POST", server.appending(path: "revoke"), form: [("client_id", LabConfig.clientID), ("token", token)])
     }
 
+    /// Every token request carries a DPoP proof, so the tokens come back bound to the app's key.
     private func token(_ form: [(String, String)]) async throws -> TokenResponse {
-        let response = try await http.send("POST", server.appending(path: "token"), form: form)
+        let response = try await http.send("POST", server.appending(path: "token"), form: form, useDPoP: true)
         guard response.status == 200 else { throw LabError(status: response.status, json: response.json) }
         return try JSONDecoder.lab.decode(TokenResponse.self, from: response.data)
     }

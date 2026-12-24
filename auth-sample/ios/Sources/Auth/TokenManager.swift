@@ -32,13 +32,17 @@ final class TokenManager {
 
     init(api: AuthAPI) {
         self.api = api
-        // iOS keeps Keychain items when the app is deleted. A reinstall must not
-        // resurrect an old login, so forget it on the first launch of an install.
-        if !UserDefaults.standard.bool(forKey: "launchedBefore") {
-            keychain.delete("refresh_token")
-            UserDefaults.standard.set(true, forKey: "launchedBefore")
-        }
         refreshToken = keychain.get("refresh_token")
+    }
+
+    /// iOS keeps Keychain items when the app is deleted. A reinstall must not resurrect
+    /// an old login or DPoP key, so forget both on the first launch of an install.
+    /// Call this before the DPoP key is loaded.
+    static func forgetLoginAfterReinstall(_ keychain: Keychain) {
+        guard !UserDefaults.standard.bool(forKey: "launchedBefore") else { return }
+        keychain.delete("refresh_token")
+        keychain.delete("dpop_key")
+        UserDefaults.standard.set(true, forKey: "launchedBefore")
     }
 
     var hasSession: Bool { refreshToken != nil }
