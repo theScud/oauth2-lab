@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.oauthlab.accounts.auth.ApiClient
+import com.oauthlab.accounts.auth.DPoPKey
 import com.oauthlab.accounts.auth.AuthApi
 import com.oauthlab.accounts.auth.AuthCoordinator
 import com.oauthlab.accounts.auth.TokenManager
@@ -37,7 +38,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         private set
 
     val log = NetworkLog()
-    private val http = HttpClient(log)
+    private val http = HttpClient(log, DPoPKey.loadOrCreate())
     val auth = AuthApi(http)
     val tokens = TokenManager(auth, SecureStore(application))
     val api = ApiClient(http, tokens)

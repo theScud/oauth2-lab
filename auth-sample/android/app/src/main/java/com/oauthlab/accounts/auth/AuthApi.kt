@@ -115,7 +115,8 @@ class AuthApi(private val http: HttpClient) {
     }
 
     private suspend fun token(vararg form: Pair<String, String>): TokenResponse {
-        val response = http.send("POST", "$server/token", form.toList())
+        // Every token request carries a DPoP proof, so the tokens come back bound to the app's key.
+        val response = http.send("POST", "$server/token", form.toList(), useDPoP = true)
         if (response.status != 200) throw LabError.from(response.status, response.json)
         return TokenResponse.from(response.json)
     }
