@@ -3,6 +3,7 @@ package com.oauthlab.accounts.core
 import androidx.compose.runtime.mutableStateListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.oauthlab.accounts.auth.DPoPKey
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,23 +29,32 @@ class HttpResponse(val status: Int, val body: String) {
 }
 
 /** Form-encoded requests, as OAuth endpoints expect, logged to the NetworkLog. */
-class HttpClient(val log: NetworkLog) {
+class HttpClient(val log: NetworkLog, private val dpop: DPoPKey) {
     private val client = OkHttpClient.Builder()
         .callTimeout(70, TimeUnit.SECONDS) // the free Render servers take ~50 s to wake up
         .readTimeout(70, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * [bearer]: an access token to send. [useDPoP]: sign a proof with the app's key and
+     * send the token as `Authorization: DPoP` (RFC 9449). Token-endpoint calls set
+     * [useDPoP] without a bearer, so the server binds the tokens it issues to this key.
+     */
     suspend fun send(
         method: String,
         url: String,
         form: List<Pair<String, String>>? = null,
         bearer: String? = null,
+        useDPoP: Boolean = false,
     ): HttpResponse {
         val body = form?.let { pairs -> FormBody.Builder().apply { pairs.forEach { (k, v) -> add(k, v) } }.build() }
         val request = Request.Builder().url(url).method(method, body)
-            .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
+            .apply {
+                if (bearer != null) header("Authorization", "${if (useDPoP) "DPoP" else "Bearer"} $bearer")
+                if (useDPoP) header("DPoP", dpop.proof(method, url, bearer))
+            }
             .build()
-        val description = describe(method, url, form, bearer)
+        val description = describe(method, url, form, bearer, useDPoP)
         return try {
             withContext(Dispatchers.IO) {
                 client.newCall(request).execute().use { HttpResponse(it.code, it.body?.string().orEmpty()) }
@@ -55,9 +65,10 @@ class HttpClient(val log: NetworkLog) {
         }
     }
 
-    private fun describe(method: String, url: String, form: List<Pair<String, String>>?, bearer: String?) = buildString {
+    private fun describe(method: String, url: String, form: List<Pair<String, String>>?, bearer: String?, useDPoP: Boolean) = buildString {
         append("$method $url")
-        if (bearer != null) append("\nAuthorization: Bearer ${bearer.take(10)}…")
+        if (bearer != null) append("\nAuthorization: ${if (useDPoP) "DPoP" else "Bearer"} ${bearer.take(10)}…")
+        if (useDPoP) append("\nDPoP: <proof signed by the app's key>")
         form?.forEach { (k, v) ->
             // Secrets stay out of the log, even a debug one.
             append("\n  $k = ${if (k == "password") "••••••" else if (v.length > 40) v.take(16) + "…" else v}")
